@@ -1768,12 +1768,29 @@ jobs:
                       Path("videos").mkdir(parents=True, exist_ok=True)
                       browser, ctx = create_antidetect_context(p, record_video_dir="videos")
                       page = ctx.new_page()
-                      page.goto("https://submit.shutterstock.com/login?landing_page=%2Fdashboard&hl=en", wait_until="domcontentloaded", timeout=60000)
-                      page.wait_for_selector("input[name='username'], input[type='email']", timeout=30000)
-                      page.fill("input[name='username'], input[type='email']", self.username)
-                      page.fill("input[name='password'], input[type='password']", self.password)
-                      page.click("button[type='submit']")
-                      page.wait_for_url("**/submit.shutterstock.com/dashboard**", timeout=60000)
+                      try:
+                          page.goto("https://submit.shutterstock.com/login?landing_page=%2Fdashboard&hl=en", wait_until="domcontentloaded", timeout=60000)
+                          page.wait_for_timeout(3500)
+                          email_sel = "input[type='email'], input[name='email'], input[name='username'], input[autocomplete='username'], input[autocomplete='email'], input#email-input, input[data-testid='email-input']"
+                          pass_sel = "input[type='password'], input[name='password'], input#password-input, input[data-testid='password-input']"
+                          page.wait_for_selector(email_sel, timeout=45000)
+                          page.locator(email_sel).first.fill(self.username)
+                          if page.locator(pass_sel).count() == 0:
+                              page.locator("button[type='submit']").first.click()
+                              page.wait_for_selector(pass_sel, timeout=30000)
+                          page.locator(pass_sel).first.fill(self.password)
+                          page.locator("button[type='submit']").first.click()
+                          page.wait_for_url("**/submit.shutterstock.com/dashboard**", timeout=60000)
+                      except Exception as ss_exc:
+                          try:
+                              shot = Path("videos") / f"shutterstock-login-debug-{int(time.time())}.png"
+                              page.screenshot(path=str(shot), full_page=False)
+                              send_telegram_media(shot, f"⚠️ <b>Shutterstock Login Debug</b>\nURL: <code>{page.url}</code>\nError: <code>{html.escape(str(ss_exc)[:240])}</code>")
+                          except Exception:
+                              pass
+                          ctx.close()
+                          browser.close()
+                          raise
 
                       for c in ctx.cookies():
                           self.session.cookies.set(c["name"], c["value"], domain=c["domain"], path=c["path"])
@@ -3617,12 +3634,29 @@ jobs:
                       Path("videos").mkdir(parents=True, exist_ok=True)
                       browser, ctx = create_antidetect_context(p, record_video_dir="videos")
                       page = ctx.new_page()
-                      page.goto("https://submit.shutterstock.com/login?landing_page=%2Fdashboard&hl=en", wait_until="domcontentloaded", timeout=60000)
-                      page.wait_for_selector("input[name='username'], input[type='email']", timeout=30000)
-                      page.fill("input[name='username'], input[type='email']", self.username)
-                      page.fill("input[name='password'], input[type='password']", self.password)
-                      page.click("button[type='submit']")
-                      page.wait_for_url("**/submit.shutterstock.com/dashboard**", timeout=60000)
+                      try:
+                          page.goto("https://submit.shutterstock.com/login?landing_page=%2Fdashboard&hl=en", wait_until="domcontentloaded", timeout=60000)
+                          page.wait_for_timeout(3500)
+                          email_sel = "input[type='email'], input[name='email'], input[name='username'], input[autocomplete='username'], input[autocomplete='email'], input#email-input, input[data-testid='email-input']"
+                          pass_sel = "input[type='password'], input[name='password'], input#password-input, input[data-testid='password-input']"
+                          page.wait_for_selector(email_sel, timeout=45000)
+                          page.locator(email_sel).first.fill(self.username)
+                          if page.locator(pass_sel).count() == 0:
+                              page.locator("button[type='submit']").first.click()
+                              page.wait_for_selector(pass_sel, timeout=30000)
+                          page.locator(pass_sel).first.fill(self.password)
+                          page.locator("button[type='submit']").first.click()
+                          page.wait_for_url("**/submit.shutterstock.com/dashboard**", timeout=60000)
+                      except Exception as ss_exc:
+                          try:
+                              shot = Path("videos") / f"shutterstock-login-debug-{int(time.time())}.png"
+                              page.screenshot(path=str(shot), full_page=False)
+                              send_telegram_media(shot, f"⚠️ <b>Shutterstock Login Debug</b>\nURL: <code>{page.url}</code>\nError: <code>{html.escape(str(ss_exc)[:240])}</code>")
+                          except Exception:
+                              pass
+                          ctx.close()
+                          browser.close()
+                          raise
 
                       for c in ctx.cookies():
                           self.session.cookies.set(c["name"], c["value"], domain=c["domain"], path=c["path"])
@@ -4398,37 +4432,72 @@ jobs:
               stats = client._xhr("GET", f"/xhr/stats?format=daily&license=all&typeFile=all&dateStart={start_14}&dateEnd={end_m}")
               totals = (stats.get("meta") or {}).get("totals") or {}
 
-              # Parse real daily earnings & downloads from Freepik /xhr/stats data
+              def _sf(v: Any) -> float:
+                  try:
+                      if isinstance(v, (int, float)):
+                          return float(v)
+                      if isinstance(v, str):
+                          return float(v.replace("$", "").replace(",", "").strip() or 0.0)
+                      return 0.0
+                  except Exception:
+                      return 0.0
+
+              def _si(v: Any) -> int:
+                  return int(round(_sf(v)))
+
+              # Parse real daily earnings & downloads from Freepik /xhr/stats data (handles list, dict, or parallel arrays)
               daily_series: Dict[str, float] = {}
               month_rev = 0.0
               month_dl = 0
               raw_data = stats.get("data")
+
+              def _record_day(d_str: str, rev_v: float, dl_v: int) -> None:
+                  nonlocal month_rev, month_dl
+                  d_raw = str(d_str or "")[:10]
+                  if len(d_raw) == 10 and d_raw[4] == "-":
+                      daily_series[d_raw] = round(daily_series.get(d_raw, 0.0) + rev_v, 2)
+                      if d_raw >= start_m:
+                          month_rev += rev_v
+                          month_dl += dl_v
+
+              def _extract_rows(items: Any) -> None:
+                  if isinstance(items, list):
+                      for row in items:
+                          if not isinstance(row, dict):
+                              continue
+                          d_raw = str(row.get("date") or row.get("day") or row.get("created_at") or row.get("label") or "")[:10]
+                          rev = _sf(row.get("revenue") or row.get("earnings") or row.get("estimatedEarnings") or row.get("amount") or row.get("total"))
+                          dl = _si(row.get("downloads") or row.get("totalDownloads") or row.get("sales") or row.get("count"))
+                          _record_day(d_raw, rev, dl)
+
               if isinstance(raw_data, list):
-                  for row in raw_data:
-                      if not isinstance(row, dict):
-                          continue
-                      d_raw = str(row.get("date") or row.get("day") or row.get("label") or "")[:10]
-                      rev = float(row.get("revenue") or row.get("earnings") or row.get("estimatedEarnings") or row.get("amount") or 0.0)
-                      dl = int(row.get("downloads") or row.get("totalDownloads") or row.get("sales") or 0)
-                      if len(d_raw) == 10 and d_raw[4] == "-":
-                          daily_series[d_raw] = round(daily_series.get(d_raw, 0.0) + rev, 2)
-                          if d_raw >= start_m:
-                              month_rev += rev
-                              month_dl += dl
+                  _extract_rows(raw_data)
               elif isinstance(raw_data, dict):
-                  for d_key, val in raw_data.items():
-                      d_raw = str(d_key)[:10]
-                      if isinstance(val, dict):
-                          rev = float(val.get("revenue") or val.get("earnings") or val.get("estimatedEarnings") or val.get("amount") or 0.0)
-                          dl = int(val.get("downloads") or val.get("totalDownloads") or val.get("sales") or 0)
-                      else:
-                          rev = float(val or 0.0)
-                          dl = 0
-                      if len(d_raw) == 10 and d_raw[4] == "-":
-                          daily_series[d_raw] = round(daily_series.get(d_raw, 0.0) + rev, 2)
-                          if d_raw >= start_m:
-                              month_rev += rev
-                              month_dl += dl
+                  # Case A: parallel arrays like {"dates": [...], "revenue": [...], "downloads": [...]}
+                  dates_arr = raw_data.get("dates") or raw_data.get("labels") or raw_data.get("days")
+                  revs_arr = raw_data.get("revenue") or raw_data.get("earnings") or raw_data.get("estimatedEarnings") or raw_data.get("amounts")
+                  dls_arr = raw_data.get("downloads") or raw_data.get("totalDownloads") or raw_data.get("sales")
+                  if isinstance(dates_arr, list) and isinstance(revs_arr, list):
+                      for idx, d_item in enumerate(dates_arr):
+                          r_v = _sf(revs_arr[idx]) if idx < len(revs_arr) else 0.0
+                          dl_v = _si(dls_arr[idx]) if isinstance(dls_arr, list) and idx < len(dls_arr) else 0
+                          _record_day(str(d_item), r_v, dl_v)
+                  else:
+                      # Case B: dict keyed by date OR nested lists (e.g. {"items": [...]} / {"chart": [...]})
+                      for d_key, val in raw_data.items():
+                          if isinstance(val, list):
+                              if len(str(d_key)) >= 10 and str(d_key)[4:5] == "-":
+                                  r_sum = sum(_sf(x.get("revenue") or x.get("earnings") or x.get("amount")) if isinstance(x, dict) else _sf(x) for x in val)
+                                  dl_sum = sum(_si(x.get("downloads") or x.get("sales")) if isinstance(x, dict) else 0 for x in val)
+                                  _record_day(str(d_key), r_sum, dl_sum)
+                              else:
+                                  _extract_rows(val)
+                          elif isinstance(val, dict):
+                              rev = _sf(val.get("revenue") or val.get("earnings") or val.get("estimatedEarnings") or val.get("amount"))
+                              dl = _si(val.get("downloads") or val.get("totalDownloads") or val.get("sales"))
+                              _record_day(str(d_key), rev, dl)
+                          else:
+                              _record_day(str(d_key), _sf(val), 0)
 
               # Fetch native per-content-type breakdown (vector, photo, psd, video)
               by_ct: Dict[str, Dict[str, Any]] = {}
