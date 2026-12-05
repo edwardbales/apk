@@ -433,7 +433,7 @@ jobs:
           async function fetchTimeout(url, opts = {}, ms = 15000) {
             const ctrl = new AbortController();
             const t = setTimeout(() => ctrl.abort(), ms);
-            try { return await fetch(url, { ...opts, signal: ctrl.signal }); } finally { clearTimeout(t); }
+            try { return await fetch(url, { ...opts, headers: { Connection: "close", ...(opts.headers || {}) }, signal: ctrl.signal }); } finally { clearTimeout(t); }
           }
           async function jget(p) {
             if (!DB) throw new Error("FIREBASE_DB_URL is not set");
@@ -825,8 +825,9 @@ jobs:
 
           (async () => {
             try {
-              if (MODE === "disconnect") { await disconnect(); return; }
+              if (MODE === "disconnect") { await disconnect(); process.exit(0); }
               await connectFlow(MODE === "test");
+              process.exit(0);
             } catch (e) {
               console.error(`❌ VPN step failed: ${e.message}`);
               process.exit(1);
@@ -1016,6 +1017,271 @@ jobs:
 
 
 
+
+          # ==============================================================================
+          # FULL ANTI-DETECT BROWSER FINGERPRINT ENGINE
+          # ==============================================================================
+          import random
+
+          FP_USER_AGENTS = [
+              "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36",
+              "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36",
+              "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
+              "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36",
+              "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36",
+              "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+              "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
+              "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/129.0.0.0 Safari/537.36",
+              "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
+              "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+              "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
+              "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+              "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36 Edg/135.0.0.0",
+              "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 Edg/134.0.0.0",
+              "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36 Edg/133.0.0.0",
+              "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36 Edg/130.0.0.0",
+              "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36",
+              "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36",
+              "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_4_1) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36",
+              "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:136.0) Gecko/20100101 Firefox/136.0",
+              "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:134.0) Gecko/20100101 Firefox/134.0",
+              "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_4_1) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4.1 Safari/605.1.15",
+              "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
+              "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.6478.122 Mobile Safari/537.36",
+          ]
+          FP_VIEWPORTS = [
+              {"width": 1366, "height": 768},
+              {"width": 1440, "height": 900},
+              {"width": 1280, "height": 800},
+              {"width": 1536, "height": 864},
+              {"width": 1600, "height": 900},
+              {"width": 1280, "height": 720},
+              {"width": 1920, "height": 1080},
+          ]
+          FP_GL_RENDERERS = [
+              "ANGLE (Intel, Intel(R) UHD Graphics 620 Direct3D11 vs_5_0 ps_5_0)",
+              "ANGLE (Intel, Intel(R) HD Graphics 630 Direct3D11 vs_5_0 ps_5_0)",
+              "ANGLE (NVIDIA, NVIDIA GeForce GTX 1050 Ti Direct3D11 vs_5_0 ps_5_0)",
+              "ANGLE (NVIDIA, NVIDIA GeForce GTX 1650 Direct3D11 vs_5_0 ps_5_0)",
+              "ANGLE (AMD, AMD Radeon RX 570 Series Direct3D11 vs_5_0 ps_5_0)",
+              "ANGLE (Intel, Intel(R) Iris Xe Graphics Direct3D11 vs_5_0 ps_5_0)",
+          ]
+          FP_VENDORS = ["Google Inc. (Intel)", "Google Inc. (NVIDIA)", "Google Inc. (AMD)", "Google Inc."]
+          FP_HC = [2, 4, 4, 6, 8, 8, 12, 16]
+          FP_DM = [2, 4, 4, 8, 8]
+
+          _RUN_FP: Optional[Dict[str, Any]] = None
+          RECORDED_VIDEO_PATHS: List[Path] = []
+
+
+          def convert_webm_to_mp4(webm_path: Path) -> Path:
+              import subprocess
+              if not webm_path.exists() or webm_path.suffix.lower() == ".mp4":
+                  return webm_path
+              mp4_path = webm_path.with_suffix(".mp4")
+              try:
+                  subprocess.run(
+                      [
+                          FFMPEG_BIN, "-y", "-loglevel", "error", "-i", str(webm_path),
+                          "-c:v", "libx264", "-preset", "veryfast", "-crf", "26",
+                          "-pix_fmt", "yuv420p", "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+                          "-r", "25", "-movflags", "+faststart", "-an", str(mp4_path),
+                      ],
+                      timeout=240,
+                      check=True,
+                  )
+                  if mp4_path.exists() and mp4_path.stat().st_size > 0:
+                      return mp4_path
+              except Exception as exc:
+                  print(f"[WARN] FFmpeg MP4 convert failed ({exc}) — using raw webm")
+              return webm_path
+
+
+          def detect_exit_timezone() -> str:
+              for url, key in [
+                  ("https://ipwho.is/", "timezone"),
+                  ("https://ipinfo.io/json", "timezone"),
+                  ("http://ip-api.com/json", "timezone"),
+              ]:
+                  try:
+                      r = requests.get(url, timeout=8)
+                      if r.ok:
+                          j = r.json()
+                          tz = j.get(key)
+                          if isinstance(tz, dict):
+                              tz = tz.get("id")
+                          if tz and isinstance(tz, str):
+                              return tz
+                  except Exception:
+                      pass
+              return "Asia/Dhaka"
+
+
+          def get_run_fingerprint() -> Dict[str, Any]:
+              global _RUN_FP
+              if _RUN_FP is not None:
+                  return _RUN_FP
+              ua_group = (os.getenv("UA_GROUP") or "random").strip().lower()
+              groups = {
+                  "chrome_windows": [u for u in FP_USER_AGENTS if "Windows" in u and "Chrome" in u and "Edg/" not in u],
+                  "edge_windows": [u for u in FP_USER_AGENTS if "Edg/" in u],
+                  "firefox": [u for u in FP_USER_AGENTS if "Firefox" in u],
+                  "chrome_macos": [u for u in FP_USER_AGENTS if "Macintosh" in u and "Chrome" in u],
+                  "safari_macos": [u for u in FP_USER_AGENTS if "Version/" in u and "Safari/605" in u],
+                  "android_mobile": [u for u in FP_USER_AGENTS if "Android" in u],
+              }
+              pool = groups.get(ua_group) or FP_USER_AGENTS
+              vp = random.choice(FP_VIEWPORTS)
+              ua = random.choice(pool)
+              plat = "MacIntel" if "Macintosh" in ua else ("Linux armv8l" if "Android" in ua else ("Linux x86_64" if "X11" in ua else "Win32"))
+              _RUN_FP = {
+                  "ua": ua,
+                  "vp": vp,
+                  "hc": random.choice(FP_HC),
+                  "dm": random.choice(FP_DM),
+                  "platform": plat,
+                  "vendor": random.choice(FP_VENDORS),
+                  "renderer": random.choice(FP_GL_RENDERERS),
+                  "noise": [random.randint(0, 2) for _ in range(8)],
+                  "tz": detect_exit_timezone(),
+              }
+              print(f"[FP] Anti-Detect Fingerprint: {vp['width']}x{vp['height']} | HC:{_RUN_FP['hc']} | DM:{_RUN_FP['dm']}GB | TZ:{_RUN_FP['tz']} | GPU:{_RUN_FP['renderer'][:42]} | UA:...{ua[-45:]}")
+              return _RUN_FP
+
+
+          def create_antidetect_context(pw: Any, record_video_dir: Optional[str] = None) -> Tuple[Any, Any]:
+              fp = get_run_fingerprint()
+              vp = fp["vp"]
+              is_headless = os.getenv("HEADLESS", "false").strip().lower() == "true"
+              browser = pw.chromium.launch(
+                  headless=is_headless,
+                  proxy=ACTIVE_PROXY_CFG if ACTIVE_PROXY_CFG.get("server") else None,
+                  args=[
+                      "--no-sandbox",
+                      "--disable-webrtc",
+                      "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+                      "--webrtc-ip-handling-policy=disable_non_proxied_udp",
+                      "--disable-blink-features=AutomationControlled",
+                      "--disable-features=IsolateOrigins,site-per-process",
+                      "--disable-dev-shm-usage",
+                      "--no-first-run",
+                      "--no-default-browser-check",
+                      f"--window-size={vp['width']},{vp['height']}",
+                  ],
+              )
+              ctx_kw: Dict[str, Any] = {
+                  "viewport": vp,
+                  "locale": "en-US",
+                  "timezone_id": fp["tz"],
+                  "user_agent": fp["ua"],
+                  "color_scheme": "light",
+                  "ignore_https_errors": True,
+              }
+              if record_video_dir:
+                  ctx_kw["record_video_dir"] = record_video_dir
+                  ctx_kw["record_video_size"] = vp
+              ctx = browser.new_context(**ctx_kw)
+              fp_json = json.dumps({
+                  "hc": fp["hc"],
+                  "dm": fp["dm"],
+                  "sw": vp["width"],
+                  "sh": vp["height"],
+                  "platform": fp["platform"],
+                  "noise": fp["noise"],
+                  "vendor": fp["vendor"],
+                  "renderer": fp["renderer"],
+              })
+              ctx.add_init_script(f"""
+              (() => {{
+                const fp = {fp_json};
+                try {{ Object.defineProperty(navigator, 'webdriver', {{ get: () => undefined }}); delete navigator.__proto__.webdriver; }} catch (_) {{}}
+                try {{
+                  Object.defineProperty(window, 'RTCPeerConnection', {{ value: undefined }});
+                  Object.defineProperty(window, 'webkitRTCPeerConnection', {{ value: undefined }});
+                  Object.defineProperty(navigator, 'mediaDevices', {{ value: undefined }});
+                }} catch (_) {{}}
+                try {{
+                  Object.defineProperty(navigator, 'hardwareConcurrency', {{ get: () => fp.hc }});
+                  Object.defineProperty(navigator, 'deviceMemory', {{ get: () => fp.dm }});
+                  Object.defineProperty(navigator, 'platform', {{ get: () => fp.platform }});
+                  Object.defineProperty(navigator, 'languages', {{ get: () => ['en-US', 'en'] }});
+                  Object.defineProperty(navigator, 'language', {{ get: () => 'en-US' }});
+                  Object.defineProperty(navigator, 'vendor', {{ get: () => 'Google Inc.' }});
+                  Object.defineProperty(navigator, 'maxTouchPoints', {{ get: () => 0 }});
+                  Object.defineProperty(navigator, 'plugins', {{
+                    get: () => ({{ length: 3, 0: {{ name: 'Chrome PDF Plugin' }}, 1: {{ name: 'Chrome PDF Viewer' }}, 2: {{ name: 'Native Client' }}, item: i => this[i], namedItem: () => null, refresh: () => {{}} }})
+                  }});
+                }} catch (_) {{}}
+                try {{
+                  Object.defineProperty(screen, 'width', {{ get: () => fp.sw }});
+                  Object.defineProperty(screen, 'height', {{ get: () => fp.sh }});
+                  Object.defineProperty(screen, 'availWidth', {{ get: () => fp.sw }});
+                  Object.defineProperty(screen, 'availHeight', {{ get: () => fp.sh - 40 }});
+                  Object.defineProperty(screen, 'colorDepth', {{ get: () => 24 }});
+                  Object.defineProperty(screen, 'pixelDepth', {{ get: () => 24 }});
+                }} catch (_) {{}}
+                try {{
+                  const _origGID = CanvasRenderingContext2D.prototype.getImageData;
+                  CanvasRenderingContext2D.prototype.getImageData = function(sx, sy, sw, sh) {{
+                    const id = _origGID.call(this, sx, sy, sw, sh);
+                    for (let i = 0; i < id.data.length; i += 4) {{
+                      id.data[i] = Math.min(255, id.data[i] + fp.noise[i % 8]);
+                      id.data[i+1] = Math.min(255, id.data[i+1] + fp.noise[(i+1) % 8]);
+                      id.data[i+2] = Math.min(255, id.data[i+2] + fp.noise[(i+2) % 8]);
+                    }}
+                    return id;
+                  }};
+                }} catch (_) {{}}
+                try {{
+                  const _origGP = WebGLRenderingContext.prototype.getParameter;
+                  WebGLRenderingContext.prototype.getParameter = function(param) {{
+                    if (param === 37445) return fp.vendor;
+                    if (param === 37446) return fp.renderer;
+                    return _origGP.call(this, param);
+                  }};
+                  if (typeof WebGL2RenderingContext !== 'undefined') {{
+                    const _origGP2 = WebGL2RenderingContext.prototype.getParameter;
+                    WebGL2RenderingContext.prototype.getParameter = function(param) {{
+                      if (param === 37445) return fp.vendor;
+                      if (param === 37446) return fp.renderer;
+                      return _origGP2.call(this, param);
+                    }};
+                  }}
+                }} catch (_) {{}}
+                try {{
+                  const _origMT = CanvasRenderingContext2D.prototype.measureText;
+                  CanvasRenderingContext2D.prototype.measureText = function(text) {{
+                    const metrics = _origMT.call(this, text);
+                    const n = fp.noise[String(text || '').length % 8] * 0.05;
+                    Object.defineProperty(metrics, 'width', {{ get: () => metrics.width + n }});
+                    return metrics;
+                  }};
+                  if (document.fonts && document.fonts.check) {{
+                    document.fonts.check = function() {{ return true; }};
+                  }}
+                }} catch (_) {{}}
+                try {{
+                  const _origCC = AudioBuffer.prototype.getChannelData;
+                  AudioBuffer.prototype.getChannelData = function(channel) {{
+                    const data = _origCC.call(this, channel);
+                    const seed = fp.noise[channel % 8];
+                    for (let i = 0; i < data.length; i += 100) data[i] += seed * 0.0000001;
+                    return data;
+                  }};
+                  if (typeof AnalyserNode !== 'undefined') {{
+                    const _origGA = AnalyserNode.prototype.getFloatFrequencyData;
+                    AnalyserNode.prototype.getFloatFrequencyData = function(arr) {{
+                      _origGA.call(this, arr);
+                      const seed = fp.noise[0] * 0.001;
+                      for (let i = 0; i < arr.length; i++) arr[i] += seed;
+                    }};
+                  }}
+                }} catch (_) {{}}
+              }})();
+              """)
+              return browser, ctx
+
+
           def get_dhaka_greeting() -> str:
               h = datetime.now(DHAKA_TZ).hour
               if 5 <= h < 12:
@@ -1041,24 +1307,7 @@ jobs:
               webm_path: Optional[Path] = None
               try:
                   with sync_playwright() as pw:
-                      proxy_kw = {"proxy": ACTIVE_PROXY_CFG} if ACTIVE_PROXY_CFG.get("server") else {}
-                      browser = pw.chromium.launch(
-                          headless=os.getenv("HEADLESS", "true").lower() == "true",
-                          args=[
-                              "--no-sandbox",
-                              "--disable-webrtc",
-                              "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
-                              "--disable-blink-features=AutomationControlled",
-                          ],
-                          **proxy_kw,
-                      )
-                      ctx = browser.new_context(
-                          viewport={"width": 1366, "height": 768},
-                          locale="en-US",
-                          ignore_https_errors=True,
-                          record_video_dir=str(vid_dir),
-                          record_video_size={"width": 1366, "height": 768},
-                      )
+                      browser, ctx = create_antidetect_context(pw, record_video_dir=str(vid_dir))
                       page = ctx.new_page()
                       try:
                           page.goto("https://browserleaks.com/ip", wait_until="load", timeout=45000)
@@ -1070,7 +1319,14 @@ jobs:
                           print(f"[WARN] BrowserLeaks clip nav issue: {nav_exc}")
                       v_obj = page.video
                       ctx.close()
+                      try:
+                          vp = Path(page.video.path()) if page.video else None
+                      except Exception:
+                          vp = None
+                      ctx.close()
                       browser.close()
+                      if vp and vp.exists() and vp not in RECORDED_VIDEO_PATHS:
+                          RECORDED_VIDEO_PATHS.append(vp)
                       if v_obj:
                           webm_path = Path(v_obj.path())
               except Exception as exc:
@@ -1343,7 +1599,7 @@ jobs:
                   self.gmail_pass = gmail_pass
                   self.session = requests.Session()
                   self.session.headers.update({
-                      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                      "User-Agent": get_run_fingerprint()["ua"],
                       "Accept": "application/json",
                       "X-Requested-With": "XMLHTTPRequest",
                       "Origin": "https://contributor.stock.adobe.com",
@@ -1352,8 +1608,8 @@ jobs:
 
               def login(self) -> bool:
                   with sync_playwright() as p:
-                      browser = p.chromium.launch(headless=True, args=["--disable-blink-features=AutomationControlled"], proxy=ACTIVE_PROXY_CFG if ACTIVE_PROXY_CFG else None)
-                      ctx = browser.new_context(viewport={"width": 1366, "height": 768})
+                      Path("videos").mkdir(parents=True, exist_ok=True)
+                      browser, ctx = create_antidetect_context(p, record_video_dir="videos")
                       page = ctx.new_page()
                       page.goto("https://contributor.stock.adobe.com/en", wait_until="domcontentloaded", timeout=60000)
 
@@ -1387,7 +1643,14 @@ jobs:
 
                       for c in ctx.cookies():
                           self.session.cookies.set(c["name"], c["value"], domain=c["domain"], path=c["path"])
+                      try:
+                          vp = Path(page.video.path()) if page.video else None
+                      except Exception:
+                          vp = None
+                      ctx.close()
                       browser.close()
+                      if vp and vp.exists() and vp not in RECORDED_VIDEO_PATHS:
+                          RECORDED_VIDEO_PATHS.append(vp)
 
                   # Verify session via overview stats endpoint from HAR [268]
                   r = self.session.get(f"{self.BASE}/user/statistics/overview?time_range=year", timeout=20)
@@ -1490,7 +1753,7 @@ jobs:
                   self.password = password
                   self.session = requests.Session()
                   self.session.headers.update({
-                      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                      "User-Agent": get_run_fingerprint()["ua"],
                       "Accept": "application/json",
                       "Origin": "https://submit.shutterstock.com",
                       "Referer": "https://submit.shutterstock.com/dashboard",
@@ -1499,8 +1762,8 @@ jobs:
 
               def login(self) -> bool:
                   with sync_playwright() as p:
-                      browser = p.chromium.launch(headless=True, args=["--disable-blink-features=AutomationControlled"], proxy=ACTIVE_PROXY_CFG if ACTIVE_PROXY_CFG else None)
-                      ctx = browser.new_context(viewport={"width": 1366, "height": 768})
+                      Path("videos").mkdir(parents=True, exist_ok=True)
+                      browser, ctx = create_antidetect_context(p, record_video_dir="videos")
                       page = ctx.new_page()
                       page.goto("https://submit.shutterstock.com/login?landing_page=%2Fdashboard&hl=en", wait_until="domcontentloaded", timeout=60000)
                       page.wait_for_selector("input[name='username'], input[type='email']", timeout=30000)
@@ -1511,7 +1774,14 @@ jobs:
 
                       for c in ctx.cookies():
                           self.session.cookies.set(c["name"], c["value"], domain=c["domain"], path=c["path"])
+                      try:
+                          vp = Path(page.video.path()) if page.video else None
+                      except Exception:
+                          vp = None
+                      ctx.close()
                       browser.close()
+                      if vp and vp.exists() and vp not in RECORDED_VIDEO_PATHS:
+                          RECORDED_VIDEO_PATHS.append(vp)
 
                   # Verify session via earnings header (HAR [74])
                   r = self.session.get(f"{self.BASE}/v2/earnings/header", timeout=20)
@@ -1624,7 +1894,7 @@ jobs:
                   self.access_token: str = ""
                   self.session = requests.Session()
                   self.session.headers.update({
-                      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                      "User-Agent": get_run_fingerprint()["ua"],
                       "Accept": "application/json, text/*",
                       "Origin": self.BASE,
                       "Referer": f"{self.BASE}/",
@@ -1648,8 +1918,8 @@ jobs:
 
                   # Fallback via Playwright if DataDome challenges direct POST
                   with sync_playwright() as p:
-                      browser = p.chromium.launch(headless=True, args=["--disable-blink-features=AutomationControlled"], proxy=ACTIVE_PROXY_CFG if ACTIVE_PROXY_CFG else None)
-                      ctx = browser.new_context(viewport={"width": 1366, "height": 768})
+                      Path("videos").mkdir(parents=True, exist_ok=True)
+                      browser, ctx = create_antidetect_context(p, record_video_dir="videos")
                       page = ctx.new_page()
                       page.goto(f"{self.BASE}/", wait_until="domcontentloaded", timeout=60000)
                       page.click("a:has-text('Log in'), button:has-text('Log in')")
@@ -1812,134 +2082,178 @@ jobs:
                   self.email = email_addr
                   self.password = password
                   self.user_id: Optional[str] = None
+                  self._pw = None
+                  self._browser = None
+                  self._ctx = None
+                  self._page = None
                   self.session = requests.Session()
                   self.session.headers.update({
-                      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                      "User-Agent": get_run_fingerprint()["ua"],
                       "Accept": "application/json, text/plain, */*",
                       "Origin": self.BASE,
                       "Referer": f"{self.BASE}/dashboard",
+                      "X-Requested-With": "XMLHttpRequest",
                   })
+
+              def close(self) -> None:
+                  vpath = None
+                  try:
+                      if self._page and self._page.video:
+                          vpath = Path(self._page.video.path())
+                  except Exception:
+                      pass
+                  for fn in (
+                      lambda: self._ctx.close() if self._ctx else None,
+                      lambda: self._browser.close() if self._browser else None,
+                      lambda: self._pw.stop() if self._pw else None,
+                  ):
+                      try:
+                          fn()
+                      except Exception:
+                          pass
+                  if vpath and vpath.exists() and vpath not in RECORDED_VIDEO_PATHS:
+                      RECORDED_VIDEO_PATHS.append(vpath)
+                  self._page = self._ctx = self._browser = self._pw = None
+
+              def _xhr(self, method: str, path_or_url: str, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+                  url = path_or_url if path_or_url.startswith("http") else f"{self.BASE}{path_or_url}"
+                  if self._page is not None:
+                      res = self._page.evaluate("""async ({ method, url, payload }) => {
+                          const opts = {
+                              method,
+                              credentials: 'include',
+                              headers: {
+                                  'accept': 'application/json, text/plain, */*',
+                                  'x-requested-with': 'XMLHttpRequest',
+                              },
+                          };
+                          if (payload !== null && payload !== undefined) {
+                              opts.headers['content-type'] = 'application/json';
+                              opts.body = JSON.stringify(payload);
+                          }
+                          const r = await fetch(url, opts);
+                          const text = await r.text();
+                          let json = null;
+                          try { json = JSON.parse(text); } catch (_) {}
+                          return { status: r.status, ok: r.ok, json, text: text.slice(0, 300) };
+                      }""", {"method": method, "url": url, "payload": payload})
+                      if not res.get("ok") or res.get("json") is None:
+                          raise RuntimeError(f"Freepik {method} {path_or_url} HTTP {res.get('status')}: {res.get('text')}")
+                      return res["json"]
+                  r = self.session.request(method, url, json=payload, timeout=30)
+                  if not r.ok:
+                      raise RuntimeError(f"Freepik {method} {path_or_url} HTTP {r.status_code}: {r.text[:250]}")
+                  try:
+                      return r.json()
+                  except Exception:
+                      raise RuntimeError(f"Freepik {method} {path_or_url} non-JSON HTTP {r.status_code}: {r.text[:250]}")
 
               def login(self) -> bool:
                   if not self.email or not self.password:
                       raise RuntimeError("FREEPIK_EMAIL or FREEPIK_PASSWORD secret is empty")
                   site_key = "6Ldd2BkuAAAAAGbqFmFzKRwRDKTkROL7UluHkcGS"
-                  is_headless = os.getenv("HEADLESS", "false").strip().lower() == "true"
-                  with sync_playwright() as p:
-                      browser = p.chromium.launch(
-                          headless=is_headless,
-                          args=[
-                              "--no-sandbox",
-                              "--disable-blink-features=AutomationControlled",
-                              "--disable-webrtc",
-                          ],
-                          proxy=ACTIVE_PROXY_CFG if ACTIVE_PROXY_CFG else None,
-                      )
-                      ctx = browser.new_context(
-                          viewport={"width": 1366, "height": 768},
-                          locale="en-US",
-                          user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36",
-                      )
-                      ctx.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined});")
-                      page = ctx.new_page()
-                      try:
-                          # HAR-verified login origin: www.magnific.com loads reCAPTCHA v3 & calls id.magnific.com/api/v2/login
-                          page.goto("https://www.magnific.com/log-in?client_id=magnific_contributor&lang=en", wait_until="domcontentloaded", timeout=60000)
-                          page.wait_for_timeout(4000)
+                  self.close()
+                  self._pw = sync_playwright().start()
+                  Path("videos").mkdir(parents=True, exist_ok=True)
+                  self._browser, self._ctx = create_antidetect_context(self._pw, record_video_dir="videos")
+                  self._page = self._ctx.new_page()
+                  page = self._page
+                  try:
+                      page.goto("https://www.magnific.com/log-in?client_id=magnific_contributor&lang=en", wait_until="domcontentloaded", timeout=60000)
+                      page.wait_for_timeout(4000)
 
-                          # Wait up to 15s for grecaptcha to load (inject script if blocked/delayed)
-                          recap_token = page.evaluate("""async (siteKey) => {
-                              const waitForG = async (ms) => {
-                                  const end = Date.now() + ms;
-                                  while (Date.now() < end) {
-                                      if (window.grecaptcha && (window.grecaptcha.execute || (window.grecaptcha.enterprise && window.grecaptcha.enterprise.execute))) return true;
-                                      await new Promise(r => setTimeout(r, 300));
-                                  }
-                                  return false;
-                              };
-                              if (!(await waitForG(8000))) {
-                                  const s = document.createElement('script');
-                                  s.src = 'https://www.google.com/recaptcha/api.js?render=' + siteKey;
-                                  document.head.appendChild(s);
-                                  await waitForG(8000);
+                      recap_token = page.evaluate("""async (siteKey) => {
+                          const waitForG = async (ms) => {
+                              const end = Date.now() + ms;
+                              while (Date.now() < end) {
+                                  if (window.grecaptcha && (window.grecaptcha.execute || (window.grecaptcha.enterprise && window.grecaptcha.enterprise.execute))) return true;
+                                  await new Promise(r => setTimeout(r, 300));
                               }
-                              const g = window.grecaptcha && (window.grecaptcha.enterprise || window.grecaptcha);
-                              if (!g || !g.execute) return "";
-                              return await new Promise((resolve) => {
-                                  try {
-                                      g.ready(() => g.execute(siteKey, { action: 'login' }).then(resolve).catch(() => resolve("")));
-                                  } catch (e) { resolve(""); }
-                              });
-                          }""", site_key)
+                              return false;
+                          };
+                          if (!(await waitForG(8000))) {
+                              const s = document.createElement('script');
+                              s.src = 'https://www.google.com/recaptcha/api.js?render=' + siteKey;
+                              document.head.appendChild(s);
+                              await waitForG(8000);
+                          }
+                          const g = window.grecaptcha && (window.grecaptcha.enterprise || window.grecaptcha);
+                          if (!g || !g.execute) return "";
+                          return await new Promise((resolve) => {
+                              try {
+                                  g.ready(() => g.execute(siteKey, { action: 'login' }).then(resolve).catch(() => resolve("")));
+                              } catch (e) { resolve(""); }
+                          });
+                      }""", site_key)
 
-                          # Direct HAR-verified POST https://id.magnific.com/api/v2/login?client_id=magnific_contributor
-                          api_res = page.evaluate("""async (payload) => {
-                              const r = await fetch('https://id.magnific.com/api/v2/login?client_id=magnific_contributor', {
-                                  method: 'POST',
-                                  headers: { 'content-type': 'application/json', 'accept': '*/*' },
-                                  credentials: 'include',
-                                  body: JSON.stringify(payload)
-                              });
-                              const text = await r.text();
-                              let json = null;
-                              try { json = JSON.parse(text); } catch (_) {}
-                              return { status: r.status, json, text: text.slice(0, 400) };
-                          }""", {
-                              "email": self.email,
-                              "password": self.password,
-                              "keepSigned": True,
-                              "recaptchaToken": recap_token or "",
-                              "recaptchaSiteKey": site_key,
-                              "lang": "en-US",
-                              "rememberedUser": 1,
-                          })
+                      api_res = page.evaluate("""async (payload) => {
+                          const r = await fetch('https://id.magnific.com/api/v2/login?client_id=magnific_contributor', {
+                              method: 'POST',
+                              headers: { 'content-type': 'application/json', 'accept': '*/*' },
+                              credentials: 'include',
+                              body: JSON.stringify(payload)
+                          });
+                          const text = await r.text();
+                          let json = null;
+                          try { json = JSON.parse(text); } catch (_) {}
+                          return { status: r.status, json, text: text.slice(0, 400) };
+                      }""", {
+                          "email": self.email,
+                          "password": self.password,
+                          "keepSigned": True,
+                          "recaptchaToken": recap_token or "",
+                          "recaptchaSiteKey": site_key,
+                          "lang": "en-US",
+                          "rememberedUser": 1,
+                      })
 
-                          rj = api_res.get("json") or {}
-                          rdata = rj.get("data") if isinstance(rj, dict) else None
-                          redirect_url = (rdata or {}).get("redirectUrl") if isinstance(rdata, dict) else None
-                          if not redirect_url:
-                              raise RuntimeError(f"Magnific API login HTTP {api_res.get('status')}: {api_res.get('text')}")
+                      rj = api_res.get("json") or {}
+                      rdata = rj.get("data") if isinstance(rj, dict) else None
+                      redirect_url = (rdata or {}).get("redirectUrl") if isinstance(rdata, dict) else None
+                      if not redirect_url:
+                          raise RuntimeError(f"Magnific API login HTTP {api_res.get('status')}: {api_res.get('text')}")
 
-                          if (rdata or {}).get("userId"):
-                              self.user_id = str(rdata["userId"])
+                      if (rdata or {}).get("userId"):
+                          self.user_id = str(rdata["userId"])
 
-                          # Follow OAuth redirect to contributor.magnific.com to establish session cookies
-                          page.goto(redirect_url, wait_until="domcontentloaded", timeout=60000)
-                          page.wait_for_timeout(3000)
-                          for c in ctx.cookies():
-                              self.session.cookies.set(c["name"], c["value"], domain=c["domain"], path=c["path"])
-                      except Exception as login_exc:
-                          shot = Path("freepik-login-error.png")
-                          try:
-                              page.screenshot(path=str(shot), full_page=True)
-                              send_telegram_media(shot, f"⚠️ <b>Freepik Login Debug</b>\nURL: <code>{page.url}</code>\nError: <code>{html.escape(str(login_exc)[:260])}</code>")
-                          except Exception:
-                              pass
-                          browser.close()
-                          raise
-                      browser.close()
+                      # Follow OAuth redirect to contributor.magnific.com to establish Cloudflare + session cookies
+                      page.goto(redirect_url, wait_until="domcontentloaded", timeout=60000)
+                      page.wait_for_timeout(4000)
+                      for c in self._ctx.cookies():
+                          self.session.cookies.set(c["name"], c["value"], domain=c["domain"], path=c["path"])
 
-                  r = self.session.get(f"{self.BASE}/xhr/user", timeout=20)
-                  if r.status_code == 200:
-                      data = r.json() or {}
-                      uobj = (data.get("data") if isinstance(data, dict) else None) or (data if isinstance(data, dict) else {})
-                      self.user_id = str(uobj.get("id") or uobj.get("user_id") or "")
+                      # Verify /xhr/user inside the real Chromium context (passes Cloudflare 100%)
+                      if not self.user_id:
+                          udata = self._xhr("GET", "/xhr/user")
+                          uobj = (udata.get("data") if isinstance(udata, dict) else None) or udata
+                          self.user_id = str((uobj or {}).get("id") or (uobj or {}).get("user_id") or "")
+                      print(f"[OK] Freepik/Magnific logged in (user_id={self.user_id})")
                       return bool(self.user_id)
-                  return False
+                  except Exception as login_exc:
+                      shot = Path("freepik-login-error.png")
+                      try:
+                          page.screenshot(path=str(shot), full_page=True)
+                          send_telegram_media(shot, f"⚠️ <b>Freepik Login Debug</b>\nURL: <code>{page.url}</code>\nError: <code>{html.escape(str(login_exc)[:260])}</code>")
+                      except Exception:
+                          pass
+                      self.close()
+                      raise
 
               def _make_jpg_preview(self, file_path: Path) -> Optional[Path]:
                   ext = file_path.suffix.lower()
                   jpg_path = file_path.with_suffix(".jpg")
                   if jpg_path.exists():
                       return jpg_path
-                  import subprocess
+                  import shutil, subprocess
                   try:
                       if ext in (".eps", ".ai"):
-                          subprocess.run(
-                              ["gs", "-dSAFER", "-dBATCH", "-dNOPAUSE", "-dEPSCrop", "-sDEVICE=jpeg", "-r300", f"-sOutputFile={jpg_path}", str(file_path)],
-                              check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=90,
-                          )
-                          return jpg_path if jpg_path.exists() else None
+                          gs_bin = shutil.which("gswin64c") or shutil.which("gs")
+                          if gs_bin:
+                              subprocess.run(
+                                  [gs_bin, "-dSAFER", "-dBATCH", "-dNOPAUSE", "-dEPSCrop", "-sDEVICE=jpeg", "-r300", f"-sOutputFile={jpg_path}", str(file_path)],
+                                  check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=90,
+                              )
+                              return jpg_path if jpg_path.exists() else None
                       if ext == ".psd":
                           from PIL import Image
                           with Image.open(file_path) as im:
@@ -1950,13 +2264,10 @@ jobs:
                   return None
 
               def _upload_one_to_gcs(self, local_file: Path, remote_path: str, mime: str) -> None:
-                  sr = self.session.post(
-                      f"{self.BASE}/xhr/upload/session",
-                      json={"path": remote_path, "content_type": mime},
-                      timeout=30,
-                  )
-                  sr.raise_for_status()
-                  session_url = sr.json()["data"]["session_url"]
+                  sr = self._xhr("POST", "/xhr/upload/session", {"path": remote_path, "content_type": mime})
+                  session_url = ((sr.get("data") or {}) if isinstance(sr, dict) else {}).get("session_url")
+                  if not session_url:
+                      raise RuntimeError(f"Freepik /xhr/upload/session returned no session_url: {str(sr)[:200]}")
                   with open(local_file, "rb") as f:
                       put_r = requests.put(
                           session_url,
@@ -1973,7 +2284,7 @@ jobs:
                   asset_type = ct_map.get(content_type.upper(), "photo")
                   remote_main = f"{self.user_id}/{asset_type}/{file_path.name}"
 
-                  # Step 1 & 2: Upload main file (+ JPG preview for vector/psd) via HAR [106]-[109]
+                  # Step 1 & 2: Upload main file (+ JPG preview for vector/psd if available)
                   self._upload_one_to_gcs(file_path, remote_main, mime)
                   stored_path = remote_main
                   if asset_type in ("vector", "psd"):
@@ -1983,26 +2294,26 @@ jobs:
                           self._upload_one_to_gcs(jpg_preview, remote_jpg, "image/jpeg")
                           stored_path = remote_jpg
 
-                  # Step 3: Notify stored (HAR [112])
-                  st_r = self.session.post(
-                      f"{self.BASE}/xhr/upload/stored",
-                      json={"path": stored_path, "asset_type": asset_type},
-                      timeout=30,
-                  )
-                  st_r.raise_for_status()
-                  st_j = st_r.json() or {}
+                  # Step 3: Notify stored via in-browser XHR
+                  st_j = self._xhr("POST", "/xhr/upload/stored", {"path": stored_path, "asset_type": asset_type})
                   asset_id = ((st_j.get("data") or {}).get("asset") or {}).get("id") if isinstance(st_j, dict) else None
                   if not asset_id:
-                      raise RuntimeError(f"Freepik /xhr/upload/stored returned no asset id: {st_r.text[:200]}")
+                      raise RuntimeError(f"Freepik /xhr/upload/stored returned no asset id: {str(st_j)[:200]}")
 
-                  # Step 4: Update title & tags (HAR [124], [125])
+                  # Step 4: Update title & tags
                   clean_kw = [k.strip() for k in keywords if k.strip()][:50]
-                  self.session.post(f"{self.BASE}/xhr/upload/update", json={"ids": [asset_id], "title": title[:200]}, timeout=30).raise_for_status()
-                  self.session.post(f"{self.BASE}/xhr/upload/update", json={"ids": [asset_id], "tags": clean_kw}, timeout=30).raise_for_status()
+                  self._xhr("POST", "/xhr/upload/update", {"ids": [asset_id], "title": title[:200]})
+                  if clean_kw:
+                      self._xhr("POST", "/xhr/upload/update", {"ids": [asset_id], "tags": clean_kw})
 
-                  # Step 5: Submit for review (HAR [127])
-                  sub_r = self.session.post(f"{self.BASE}/xhr/upload/submit", json={"ids": [asset_id]}, timeout=30)
-                  sub_r.raise_for_status()
+                  # Step 5: Submit for review
+                  self._xhr("POST", "/xhr/upload/submit", {"ids": [asset_id]})
+                  try:
+                      if self._page is not None:
+                          self._page.goto(f"{self.BASE}/uploads/in-review", wait_until="domcontentloaded", timeout=25000)
+                          self._page.wait_for_timeout(3500)
+                  except Exception:
+                      pass
                   return {"status": "submitted", "id": asset_id}
 
 
@@ -2019,7 +2330,7 @@ jobs:
                   self.gmail_pass = gmail_pass
                   self.session = requests.Session()
                   self.session.headers.update({
-                      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                      "User-Agent": get_run_fingerprint()["ua"],
                       "Accept": "application/json",
                       "Origin": "https://contributors.vecteezy.com",
                       "Referer": "https://contributors.vecteezy.com/sign_in",
@@ -2260,6 +2571,12 @@ jobs:
                       send_telegram_media(local_file, caption)
                   time.sleep(15)
 
+              for c in clients.values():
+                  if hasattr(c, "close"):
+                      try:
+                          c.close()
+                      except Exception:
+                          pass
               elapsed = int(time.time() - run_started)
               dur_str = f"{elapsed // 60} মিনিট {elapsed % 60} সেকেন্ড" if elapsed >= 60 else f"{elapsed} সেকেন্ড"
               final_msg = (
@@ -2273,11 +2590,21 @@ jobs:
                   f"🕒 শেষ: {fmt_dhaka_now()}\n\n"
                   f"🎬 রানের IP ও সেশন প্রুফ রেকর্ডিং সংযুক্ত।"
               )
-              proof_vid = record_session_proof_video()
-              if proof_vid and proof_vid.exists():
-                  send_telegram_media(proof_vid, final_msg)
-              else:
-                  send_telegram(final_msg)
+              time.sleep(2)
+              sent_vid = False
+              valid_vids = [v for v in RECORDED_VIDEO_PATHS if v.exists() and v.stat().st_size > 1000]
+              if valid_vids:
+                  # Send the full login + dashboard + upload recording (converted to H.264 MP4)
+                  best_vid = max(valid_vids, key=lambda x: x.stat().st_size)
+                  mp4_vid = convert_webm_to_mp4(best_vid)
+                  send_telegram_media(mp4_vid, final_msg)
+                  sent_vid = True
+              if not sent_vid:
+                  proof_vid = record_session_proof_video()
+                  if proof_vid and proof_vid.exists():
+                      send_telegram_media(proof_vid, final_msg)
+                  else:
+                      send_telegram(final_msg)
 
 
           if __name__ == "__main__":
@@ -2511,6 +2838,271 @@ jobs:
 
 
 
+
+          # ==============================================================================
+          # FULL ANTI-DETECT BROWSER FINGERPRINT ENGINE
+          # ==============================================================================
+          import random
+
+          FP_USER_AGENTS = [
+              "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36",
+              "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36",
+              "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
+              "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36",
+              "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36",
+              "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+              "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
+              "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/129.0.0.0 Safari/537.36",
+              "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
+              "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+              "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
+              "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+              "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36 Edg/135.0.0.0",
+              "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 Edg/134.0.0.0",
+              "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36 Edg/133.0.0.0",
+              "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36 Edg/130.0.0.0",
+              "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36",
+              "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36",
+              "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_4_1) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36",
+              "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:136.0) Gecko/20100101 Firefox/136.0",
+              "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:134.0) Gecko/20100101 Firefox/134.0",
+              "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_4_1) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4.1 Safari/605.1.15",
+              "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36",
+              "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.6478.122 Mobile Safari/537.36",
+          ]
+          FP_VIEWPORTS = [
+              {"width": 1366, "height": 768},
+              {"width": 1440, "height": 900},
+              {"width": 1280, "height": 800},
+              {"width": 1536, "height": 864},
+              {"width": 1600, "height": 900},
+              {"width": 1280, "height": 720},
+              {"width": 1920, "height": 1080},
+          ]
+          FP_GL_RENDERERS = [
+              "ANGLE (Intel, Intel(R) UHD Graphics 620 Direct3D11 vs_5_0 ps_5_0)",
+              "ANGLE (Intel, Intel(R) HD Graphics 630 Direct3D11 vs_5_0 ps_5_0)",
+              "ANGLE (NVIDIA, NVIDIA GeForce GTX 1050 Ti Direct3D11 vs_5_0 ps_5_0)",
+              "ANGLE (NVIDIA, NVIDIA GeForce GTX 1650 Direct3D11 vs_5_0 ps_5_0)",
+              "ANGLE (AMD, AMD Radeon RX 570 Series Direct3D11 vs_5_0 ps_5_0)",
+              "ANGLE (Intel, Intel(R) Iris Xe Graphics Direct3D11 vs_5_0 ps_5_0)",
+          ]
+          FP_VENDORS = ["Google Inc. (Intel)", "Google Inc. (NVIDIA)", "Google Inc. (AMD)", "Google Inc."]
+          FP_HC = [2, 4, 4, 6, 8, 8, 12, 16]
+          FP_DM = [2, 4, 4, 8, 8]
+
+          _RUN_FP: Optional[Dict[str, Any]] = None
+          RECORDED_VIDEO_PATHS: List[Path] = []
+
+
+          def convert_webm_to_mp4(webm_path: Path) -> Path:
+              import subprocess
+              if not webm_path.exists() or webm_path.suffix.lower() == ".mp4":
+                  return webm_path
+              mp4_path = webm_path.with_suffix(".mp4")
+              try:
+                  subprocess.run(
+                      [
+                          FFMPEG_BIN, "-y", "-loglevel", "error", "-i", str(webm_path),
+                          "-c:v", "libx264", "-preset", "veryfast", "-crf", "26",
+                          "-pix_fmt", "yuv420p", "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+                          "-r", "25", "-movflags", "+faststart", "-an", str(mp4_path),
+                      ],
+                      timeout=240,
+                      check=True,
+                  )
+                  if mp4_path.exists() and mp4_path.stat().st_size > 0:
+                      return mp4_path
+              except Exception as exc:
+                  print(f"[WARN] FFmpeg MP4 convert failed ({exc}) — using raw webm")
+              return webm_path
+
+
+          def detect_exit_timezone() -> str:
+              for url, key in [
+                  ("https://ipwho.is/", "timezone"),
+                  ("https://ipinfo.io/json", "timezone"),
+                  ("http://ip-api.com/json", "timezone"),
+              ]:
+                  try:
+                      r = requests.get(url, timeout=8)
+                      if r.ok:
+                          j = r.json()
+                          tz = j.get(key)
+                          if isinstance(tz, dict):
+                              tz = tz.get("id")
+                          if tz and isinstance(tz, str):
+                              return tz
+                  except Exception:
+                      pass
+              return "Asia/Dhaka"
+
+
+          def get_run_fingerprint() -> Dict[str, Any]:
+              global _RUN_FP
+              if _RUN_FP is not None:
+                  return _RUN_FP
+              ua_group = (os.getenv("UA_GROUP") or "random").strip().lower()
+              groups = {
+                  "chrome_windows": [u for u in FP_USER_AGENTS if "Windows" in u and "Chrome" in u and "Edg/" not in u],
+                  "edge_windows": [u for u in FP_USER_AGENTS if "Edg/" in u],
+                  "firefox": [u for u in FP_USER_AGENTS if "Firefox" in u],
+                  "chrome_macos": [u for u in FP_USER_AGENTS if "Macintosh" in u and "Chrome" in u],
+                  "safari_macos": [u for u in FP_USER_AGENTS if "Version/" in u and "Safari/605" in u],
+                  "android_mobile": [u for u in FP_USER_AGENTS if "Android" in u],
+              }
+              pool = groups.get(ua_group) or FP_USER_AGENTS
+              vp = random.choice(FP_VIEWPORTS)
+              ua = random.choice(pool)
+              plat = "MacIntel" if "Macintosh" in ua else ("Linux armv8l" if "Android" in ua else ("Linux x86_64" if "X11" in ua else "Win32"))
+              _RUN_FP = {
+                  "ua": ua,
+                  "vp": vp,
+                  "hc": random.choice(FP_HC),
+                  "dm": random.choice(FP_DM),
+                  "platform": plat,
+                  "vendor": random.choice(FP_VENDORS),
+                  "renderer": random.choice(FP_GL_RENDERERS),
+                  "noise": [random.randint(0, 2) for _ in range(8)],
+                  "tz": detect_exit_timezone(),
+              }
+              print(f"[FP] Anti-Detect Fingerprint: {vp['width']}x{vp['height']} | HC:{_RUN_FP['hc']} | DM:{_RUN_FP['dm']}GB | TZ:{_RUN_FP['tz']} | GPU:{_RUN_FP['renderer'][:42]} | UA:...{ua[-45:]}")
+              return _RUN_FP
+
+
+          def create_antidetect_context(pw: Any, record_video_dir: Optional[str] = None) -> Tuple[Any, Any]:
+              fp = get_run_fingerprint()
+              vp = fp["vp"]
+              is_headless = os.getenv("HEADLESS", "false").strip().lower() == "true"
+              browser = pw.chromium.launch(
+                  headless=is_headless,
+                  proxy=ACTIVE_PROXY_CFG if ACTIVE_PROXY_CFG.get("server") else None,
+                  args=[
+                      "--no-sandbox",
+                      "--disable-webrtc",
+                      "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+                      "--webrtc-ip-handling-policy=disable_non_proxied_udp",
+                      "--disable-blink-features=AutomationControlled",
+                      "--disable-features=IsolateOrigins,site-per-process",
+                      "--disable-dev-shm-usage",
+                      "--no-first-run",
+                      "--no-default-browser-check",
+                      f"--window-size={vp['width']},{vp['height']}",
+                  ],
+              )
+              ctx_kw: Dict[str, Any] = {
+                  "viewport": vp,
+                  "locale": "en-US",
+                  "timezone_id": fp["tz"],
+                  "user_agent": fp["ua"],
+                  "color_scheme": "light",
+                  "ignore_https_errors": True,
+              }
+              if record_video_dir:
+                  ctx_kw["record_video_dir"] = record_video_dir
+                  ctx_kw["record_video_size"] = vp
+              ctx = browser.new_context(**ctx_kw)
+              fp_json = json.dumps({
+                  "hc": fp["hc"],
+                  "dm": fp["dm"],
+                  "sw": vp["width"],
+                  "sh": vp["height"],
+                  "platform": fp["platform"],
+                  "noise": fp["noise"],
+                  "vendor": fp["vendor"],
+                  "renderer": fp["renderer"],
+              })
+              ctx.add_init_script(f"""
+              (() => {{
+                const fp = {fp_json};
+                try {{ Object.defineProperty(navigator, 'webdriver', {{ get: () => undefined }}); delete navigator.__proto__.webdriver; }} catch (_) {{}}
+                try {{
+                  Object.defineProperty(window, 'RTCPeerConnection', {{ value: undefined }});
+                  Object.defineProperty(window, 'webkitRTCPeerConnection', {{ value: undefined }});
+                  Object.defineProperty(navigator, 'mediaDevices', {{ value: undefined }});
+                }} catch (_) {{}}
+                try {{
+                  Object.defineProperty(navigator, 'hardwareConcurrency', {{ get: () => fp.hc }});
+                  Object.defineProperty(navigator, 'deviceMemory', {{ get: () => fp.dm }});
+                  Object.defineProperty(navigator, 'platform', {{ get: () => fp.platform }});
+                  Object.defineProperty(navigator, 'languages', {{ get: () => ['en-US', 'en'] }});
+                  Object.defineProperty(navigator, 'language', {{ get: () => 'en-US' }});
+                  Object.defineProperty(navigator, 'vendor', {{ get: () => 'Google Inc.' }});
+                  Object.defineProperty(navigator, 'maxTouchPoints', {{ get: () => 0 }});
+                  Object.defineProperty(navigator, 'plugins', {{
+                    get: () => ({{ length: 3, 0: {{ name: 'Chrome PDF Plugin' }}, 1: {{ name: 'Chrome PDF Viewer' }}, 2: {{ name: 'Native Client' }}, item: i => this[i], namedItem: () => null, refresh: () => {{}} }})
+                  }});
+                }} catch (_) {{}}
+                try {{
+                  Object.defineProperty(screen, 'width', {{ get: () => fp.sw }});
+                  Object.defineProperty(screen, 'height', {{ get: () => fp.sh }});
+                  Object.defineProperty(screen, 'availWidth', {{ get: () => fp.sw }});
+                  Object.defineProperty(screen, 'availHeight', {{ get: () => fp.sh - 40 }});
+                  Object.defineProperty(screen, 'colorDepth', {{ get: () => 24 }});
+                  Object.defineProperty(screen, 'pixelDepth', {{ get: () => 24 }});
+                }} catch (_) {{}}
+                try {{
+                  const _origGID = CanvasRenderingContext2D.prototype.getImageData;
+                  CanvasRenderingContext2D.prototype.getImageData = function(sx, sy, sw, sh) {{
+                    const id = _origGID.call(this, sx, sy, sw, sh);
+                    for (let i = 0; i < id.data.length; i += 4) {{
+                      id.data[i] = Math.min(255, id.data[i] + fp.noise[i % 8]);
+                      id.data[i+1] = Math.min(255, id.data[i+1] + fp.noise[(i+1) % 8]);
+                      id.data[i+2] = Math.min(255, id.data[i+2] + fp.noise[(i+2) % 8]);
+                    }}
+                    return id;
+                  }};
+                }} catch (_) {{}}
+                try {{
+                  const _origGP = WebGLRenderingContext.prototype.getParameter;
+                  WebGLRenderingContext.prototype.getParameter = function(param) {{
+                    if (param === 37445) return fp.vendor;
+                    if (param === 37446) return fp.renderer;
+                    return _origGP.call(this, param);
+                  }};
+                  if (typeof WebGL2RenderingContext !== 'undefined') {{
+                    const _origGP2 = WebGL2RenderingContext.prototype.getParameter;
+                    WebGL2RenderingContext.prototype.getParameter = function(param) {{
+                      if (param === 37445) return fp.vendor;
+                      if (param === 37446) return fp.renderer;
+                      return _origGP2.call(this, param);
+                    }};
+                  }}
+                }} catch (_) {{}}
+                try {{
+                  const _origMT = CanvasRenderingContext2D.prototype.measureText;
+                  CanvasRenderingContext2D.prototype.measureText = function(text) {{
+                    const metrics = _origMT.call(this, text);
+                    const n = fp.noise[String(text || '').length % 8] * 0.05;
+                    Object.defineProperty(metrics, 'width', {{ get: () => metrics.width + n }});
+                    return metrics;
+                  }};
+                  if (document.fonts && document.fonts.check) {{
+                    document.fonts.check = function() {{ return true; }};
+                  }}
+                }} catch (_) {{}}
+                try {{
+                  const _origCC = AudioBuffer.prototype.getChannelData;
+                  AudioBuffer.prototype.getChannelData = function(channel) {{
+                    const data = _origCC.call(this, channel);
+                    const seed = fp.noise[channel % 8];
+                    for (let i = 0; i < data.length; i += 100) data[i] += seed * 0.0000001;
+                    return data;
+                  }};
+                  if (typeof AnalyserNode !== 'undefined') {{
+                    const _origGA = AnalyserNode.prototype.getFloatFrequencyData;
+                    AnalyserNode.prototype.getFloatFrequencyData = function(arr) {{
+                      _origGA.call(this, arr);
+                      const seed = fp.noise[0] * 0.001;
+                      for (let i = 0; i < arr.length; i++) arr[i] += seed;
+                    }};
+                  }}
+                }} catch (_) {{}}
+              }})();
+              """)
+              return browser, ctx
+
+
           def get_dhaka_greeting() -> str:
               h = datetime.now(DHAKA_TZ).hour
               if 5 <= h < 12:
@@ -2536,24 +3128,7 @@ jobs:
               webm_path: Optional[Path] = None
               try:
                   with sync_playwright() as pw:
-                      proxy_kw = {"proxy": ACTIVE_PROXY_CFG} if ACTIVE_PROXY_CFG.get("server") else {}
-                      browser = pw.chromium.launch(
-                          headless=os.getenv("HEADLESS", "true").lower() == "true",
-                          args=[
-                              "--no-sandbox",
-                              "--disable-webrtc",
-                              "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
-                              "--disable-blink-features=AutomationControlled",
-                          ],
-                          **proxy_kw,
-                      )
-                      ctx = browser.new_context(
-                          viewport={"width": 1366, "height": 768},
-                          locale="en-US",
-                          ignore_https_errors=True,
-                          record_video_dir=str(vid_dir),
-                          record_video_size={"width": 1366, "height": 768},
-                      )
+                      browser, ctx = create_antidetect_context(pw, record_video_dir=str(vid_dir))
                       page = ctx.new_page()
                       try:
                           page.goto("https://browserleaks.com/ip", wait_until="load", timeout=45000)
@@ -2565,7 +3140,14 @@ jobs:
                           print(f"[WARN] BrowserLeaks clip nav issue: {nav_exc}")
                       v_obj = page.video
                       ctx.close()
+                      try:
+                          vp = Path(page.video.path()) if page.video else None
+                      except Exception:
+                          vp = None
+                      ctx.close()
                       browser.close()
+                      if vp and vp.exists() and vp not in RECORDED_VIDEO_PATHS:
+                          RECORDED_VIDEO_PATHS.append(vp)
                       if v_obj:
                           webm_path = Path(v_obj.path())
               except Exception as exc:
@@ -2838,7 +3420,7 @@ jobs:
                   self.gmail_pass = gmail_pass
                   self.session = requests.Session()
                   self.session.headers.update({
-                      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                      "User-Agent": get_run_fingerprint()["ua"],
                       "Accept": "application/json",
                       "X-Requested-With": "XMLHTTPRequest",
                       "Origin": "https://contributor.stock.adobe.com",
@@ -2847,8 +3429,8 @@ jobs:
 
               def login(self) -> bool:
                   with sync_playwright() as p:
-                      browser = p.chromium.launch(headless=True, args=["--disable-blink-features=AutomationControlled"], proxy=ACTIVE_PROXY_CFG if ACTIVE_PROXY_CFG else None)
-                      ctx = browser.new_context(viewport={"width": 1366, "height": 768})
+                      Path("videos").mkdir(parents=True, exist_ok=True)
+                      browser, ctx = create_antidetect_context(p, record_video_dir="videos")
                       page = ctx.new_page()
                       page.goto("https://contributor.stock.adobe.com/en", wait_until="domcontentloaded", timeout=60000)
 
@@ -2882,7 +3464,14 @@ jobs:
 
                       for c in ctx.cookies():
                           self.session.cookies.set(c["name"], c["value"], domain=c["domain"], path=c["path"])
+                      try:
+                          vp = Path(page.video.path()) if page.video else None
+                      except Exception:
+                          vp = None
+                      ctx.close()
                       browser.close()
+                      if vp and vp.exists() and vp not in RECORDED_VIDEO_PATHS:
+                          RECORDED_VIDEO_PATHS.append(vp)
 
                   # Verify session via overview stats endpoint from HAR [268]
                   r = self.session.get(f"{self.BASE}/user/statistics/overview?time_range=year", timeout=20)
@@ -2985,7 +3574,7 @@ jobs:
                   self.password = password
                   self.session = requests.Session()
                   self.session.headers.update({
-                      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                      "User-Agent": get_run_fingerprint()["ua"],
                       "Accept": "application/json",
                       "Origin": "https://submit.shutterstock.com",
                       "Referer": "https://submit.shutterstock.com/dashboard",
@@ -2994,8 +3583,8 @@ jobs:
 
               def login(self) -> bool:
                   with sync_playwright() as p:
-                      browser = p.chromium.launch(headless=True, args=["--disable-blink-features=AutomationControlled"], proxy=ACTIVE_PROXY_CFG if ACTIVE_PROXY_CFG else None)
-                      ctx = browser.new_context(viewport={"width": 1366, "height": 768})
+                      Path("videos").mkdir(parents=True, exist_ok=True)
+                      browser, ctx = create_antidetect_context(p, record_video_dir="videos")
                       page = ctx.new_page()
                       page.goto("https://submit.shutterstock.com/login?landing_page=%2Fdashboard&hl=en", wait_until="domcontentloaded", timeout=60000)
                       page.wait_for_selector("input[name='username'], input[type='email']", timeout=30000)
@@ -3006,7 +3595,14 @@ jobs:
 
                       for c in ctx.cookies():
                           self.session.cookies.set(c["name"], c["value"], domain=c["domain"], path=c["path"])
+                      try:
+                          vp = Path(page.video.path()) if page.video else None
+                      except Exception:
+                          vp = None
+                      ctx.close()
                       browser.close()
+                      if vp and vp.exists() and vp not in RECORDED_VIDEO_PATHS:
+                          RECORDED_VIDEO_PATHS.append(vp)
 
                   # Verify session via earnings header (HAR [74])
                   r = self.session.get(f"{self.BASE}/v2/earnings/header", timeout=20)
@@ -3119,7 +3715,7 @@ jobs:
                   self.access_token: str = ""
                   self.session = requests.Session()
                   self.session.headers.update({
-                      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                      "User-Agent": get_run_fingerprint()["ua"],
                       "Accept": "application/json, text/*",
                       "Origin": self.BASE,
                       "Referer": f"{self.BASE}/",
@@ -3143,8 +3739,8 @@ jobs:
 
                   # Fallback via Playwright if DataDome challenges direct POST
                   with sync_playwright() as p:
-                      browser = p.chromium.launch(headless=True, args=["--disable-blink-features=AutomationControlled"], proxy=ACTIVE_PROXY_CFG if ACTIVE_PROXY_CFG else None)
-                      ctx = browser.new_context(viewport={"width": 1366, "height": 768})
+                      Path("videos").mkdir(parents=True, exist_ok=True)
+                      browser, ctx = create_antidetect_context(p, record_video_dir="videos")
                       page = ctx.new_page()
                       page.goto(f"{self.BASE}/", wait_until="domcontentloaded", timeout=60000)
                       page.click("a:has-text('Log in'), button:has-text('Log in')")
@@ -3307,134 +3903,178 @@ jobs:
                   self.email = email_addr
                   self.password = password
                   self.user_id: Optional[str] = None
+                  self._pw = None
+                  self._browser = None
+                  self._ctx = None
+                  self._page = None
                   self.session = requests.Session()
                   self.session.headers.update({
-                      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                      "User-Agent": get_run_fingerprint()["ua"],
                       "Accept": "application/json, text/plain, */*",
                       "Origin": self.BASE,
                       "Referer": f"{self.BASE}/dashboard",
+                      "X-Requested-With": "XMLHttpRequest",
                   })
+
+              def close(self) -> None:
+                  vpath = None
+                  try:
+                      if self._page and self._page.video:
+                          vpath = Path(self._page.video.path())
+                  except Exception:
+                      pass
+                  for fn in (
+                      lambda: self._ctx.close() if self._ctx else None,
+                      lambda: self._browser.close() if self._browser else None,
+                      lambda: self._pw.stop() if self._pw else None,
+                  ):
+                      try:
+                          fn()
+                      except Exception:
+                          pass
+                  if vpath and vpath.exists() and vpath not in RECORDED_VIDEO_PATHS:
+                      RECORDED_VIDEO_PATHS.append(vpath)
+                  self._page = self._ctx = self._browser = self._pw = None
+
+              def _xhr(self, method: str, path_or_url: str, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+                  url = path_or_url if path_or_url.startswith("http") else f"{self.BASE}{path_or_url}"
+                  if self._page is not None:
+                      res = self._page.evaluate("""async ({ method, url, payload }) => {
+                          const opts = {
+                              method,
+                              credentials: 'include',
+                              headers: {
+                                  'accept': 'application/json, text/plain, */*',
+                                  'x-requested-with': 'XMLHttpRequest',
+                              },
+                          };
+                          if (payload !== null && payload !== undefined) {
+                              opts.headers['content-type'] = 'application/json';
+                              opts.body = JSON.stringify(payload);
+                          }
+                          const r = await fetch(url, opts);
+                          const text = await r.text();
+                          let json = null;
+                          try { json = JSON.parse(text); } catch (_) {}
+                          return { status: r.status, ok: r.ok, json, text: text.slice(0, 300) };
+                      }""", {"method": method, "url": url, "payload": payload})
+                      if not res.get("ok") or res.get("json") is None:
+                          raise RuntimeError(f"Freepik {method} {path_or_url} HTTP {res.get('status')}: {res.get('text')}")
+                      return res["json"]
+                  r = self.session.request(method, url, json=payload, timeout=30)
+                  if not r.ok:
+                      raise RuntimeError(f"Freepik {method} {path_or_url} HTTP {r.status_code}: {r.text[:250]}")
+                  try:
+                      return r.json()
+                  except Exception:
+                      raise RuntimeError(f"Freepik {method} {path_or_url} non-JSON HTTP {r.status_code}: {r.text[:250]}")
 
               def login(self) -> bool:
                   if not self.email or not self.password:
                       raise RuntimeError("FREEPIK_EMAIL or FREEPIK_PASSWORD secret is empty")
                   site_key = "6Ldd2BkuAAAAAGbqFmFzKRwRDKTkROL7UluHkcGS"
-                  is_headless = os.getenv("HEADLESS", "false").strip().lower() == "true"
-                  with sync_playwright() as p:
-                      browser = p.chromium.launch(
-                          headless=is_headless,
-                          args=[
-                              "--no-sandbox",
-                              "--disable-blink-features=AutomationControlled",
-                              "--disable-webrtc",
-                          ],
-                          proxy=ACTIVE_PROXY_CFG if ACTIVE_PROXY_CFG else None,
-                      )
-                      ctx = browser.new_context(
-                          viewport={"width": 1366, "height": 768},
-                          locale="en-US",
-                          user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36",
-                      )
-                      ctx.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined});")
-                      page = ctx.new_page()
-                      try:
-                          # HAR-verified login origin: www.magnific.com loads reCAPTCHA v3 & calls id.magnific.com/api/v2/login
-                          page.goto("https://www.magnific.com/log-in?client_id=magnific_contributor&lang=en", wait_until="domcontentloaded", timeout=60000)
-                          page.wait_for_timeout(4000)
+                  self.close()
+                  self._pw = sync_playwright().start()
+                  Path("videos").mkdir(parents=True, exist_ok=True)
+                  self._browser, self._ctx = create_antidetect_context(self._pw, record_video_dir="videos")
+                  self._page = self._ctx.new_page()
+                  page = self._page
+                  try:
+                      page.goto("https://www.magnific.com/log-in?client_id=magnific_contributor&lang=en", wait_until="domcontentloaded", timeout=60000)
+                      page.wait_for_timeout(4000)
 
-                          # Wait up to 15s for grecaptcha to load (inject script if blocked/delayed)
-                          recap_token = page.evaluate("""async (siteKey) => {
-                              const waitForG = async (ms) => {
-                                  const end = Date.now() + ms;
-                                  while (Date.now() < end) {
-                                      if (window.grecaptcha && (window.grecaptcha.execute || (window.grecaptcha.enterprise && window.grecaptcha.enterprise.execute))) return true;
-                                      await new Promise(r => setTimeout(r, 300));
-                                  }
-                                  return false;
-                              };
-                              if (!(await waitForG(8000))) {
-                                  const s = document.createElement('script');
-                                  s.src = 'https://www.google.com/recaptcha/api.js?render=' + siteKey;
-                                  document.head.appendChild(s);
-                                  await waitForG(8000);
+                      recap_token = page.evaluate("""async (siteKey) => {
+                          const waitForG = async (ms) => {
+                              const end = Date.now() + ms;
+                              while (Date.now() < end) {
+                                  if (window.grecaptcha && (window.grecaptcha.execute || (window.grecaptcha.enterprise && window.grecaptcha.enterprise.execute))) return true;
+                                  await new Promise(r => setTimeout(r, 300));
                               }
-                              const g = window.grecaptcha && (window.grecaptcha.enterprise || window.grecaptcha);
-                              if (!g || !g.execute) return "";
-                              return await new Promise((resolve) => {
-                                  try {
-                                      g.ready(() => g.execute(siteKey, { action: 'login' }).then(resolve).catch(() => resolve("")));
-                                  } catch (e) { resolve(""); }
-                              });
-                          }""", site_key)
+                              return false;
+                          };
+                          if (!(await waitForG(8000))) {
+                              const s = document.createElement('script');
+                              s.src = 'https://www.google.com/recaptcha/api.js?render=' + siteKey;
+                              document.head.appendChild(s);
+                              await waitForG(8000);
+                          }
+                          const g = window.grecaptcha && (window.grecaptcha.enterprise || window.grecaptcha);
+                          if (!g || !g.execute) return "";
+                          return await new Promise((resolve) => {
+                              try {
+                                  g.ready(() => g.execute(siteKey, { action: 'login' }).then(resolve).catch(() => resolve("")));
+                              } catch (e) { resolve(""); }
+                          });
+                      }""", site_key)
 
-                          # Direct HAR-verified POST https://id.magnific.com/api/v2/login?client_id=magnific_contributor
-                          api_res = page.evaluate("""async (payload) => {
-                              const r = await fetch('https://id.magnific.com/api/v2/login?client_id=magnific_contributor', {
-                                  method: 'POST',
-                                  headers: { 'content-type': 'application/json', 'accept': '*/*' },
-                                  credentials: 'include',
-                                  body: JSON.stringify(payload)
-                              });
-                              const text = await r.text();
-                              let json = null;
-                              try { json = JSON.parse(text); } catch (_) {}
-                              return { status: r.status, json, text: text.slice(0, 400) };
-                          }""", {
-                              "email": self.email,
-                              "password": self.password,
-                              "keepSigned": True,
-                              "recaptchaToken": recap_token or "",
-                              "recaptchaSiteKey": site_key,
-                              "lang": "en-US",
-                              "rememberedUser": 1,
-                          })
+                      api_res = page.evaluate("""async (payload) => {
+                          const r = await fetch('https://id.magnific.com/api/v2/login?client_id=magnific_contributor', {
+                              method: 'POST',
+                              headers: { 'content-type': 'application/json', 'accept': '*/*' },
+                              credentials: 'include',
+                              body: JSON.stringify(payload)
+                          });
+                          const text = await r.text();
+                          let json = null;
+                          try { json = JSON.parse(text); } catch (_) {}
+                          return { status: r.status, json, text: text.slice(0, 400) };
+                      }""", {
+                          "email": self.email,
+                          "password": self.password,
+                          "keepSigned": True,
+                          "recaptchaToken": recap_token or "",
+                          "recaptchaSiteKey": site_key,
+                          "lang": "en-US",
+                          "rememberedUser": 1,
+                      })
 
-                          rj = api_res.get("json") or {}
-                          rdata = rj.get("data") if isinstance(rj, dict) else None
-                          redirect_url = (rdata or {}).get("redirectUrl") if isinstance(rdata, dict) else None
-                          if not redirect_url:
-                              raise RuntimeError(f"Magnific API login HTTP {api_res.get('status')}: {api_res.get('text')}")
+                      rj = api_res.get("json") or {}
+                      rdata = rj.get("data") if isinstance(rj, dict) else None
+                      redirect_url = (rdata or {}).get("redirectUrl") if isinstance(rdata, dict) else None
+                      if not redirect_url:
+                          raise RuntimeError(f"Magnific API login HTTP {api_res.get('status')}: {api_res.get('text')}")
 
-                          if (rdata or {}).get("userId"):
-                              self.user_id = str(rdata["userId"])
+                      if (rdata or {}).get("userId"):
+                          self.user_id = str(rdata["userId"])
 
-                          # Follow OAuth redirect to contributor.magnific.com to establish session cookies
-                          page.goto(redirect_url, wait_until="domcontentloaded", timeout=60000)
-                          page.wait_for_timeout(3000)
-                          for c in ctx.cookies():
-                              self.session.cookies.set(c["name"], c["value"], domain=c["domain"], path=c["path"])
-                      except Exception as login_exc:
-                          shot = Path("freepik-login-error.png")
-                          try:
-                              page.screenshot(path=str(shot), full_page=True)
-                              send_telegram_media(shot, f"⚠️ <b>Freepik Login Debug</b>\nURL: <code>{page.url}</code>\nError: <code>{html.escape(str(login_exc)[:260])}</code>")
-                          except Exception:
-                              pass
-                          browser.close()
-                          raise
-                      browser.close()
+                      # Follow OAuth redirect to contributor.magnific.com to establish Cloudflare + session cookies
+                      page.goto(redirect_url, wait_until="domcontentloaded", timeout=60000)
+                      page.wait_for_timeout(4000)
+                      for c in self._ctx.cookies():
+                          self.session.cookies.set(c["name"], c["value"], domain=c["domain"], path=c["path"])
 
-                  r = self.session.get(f"{self.BASE}/xhr/user", timeout=20)
-                  if r.status_code == 200:
-                      data = r.json() or {}
-                      uobj = (data.get("data") if isinstance(data, dict) else None) or (data if isinstance(data, dict) else {})
-                      self.user_id = str(uobj.get("id") or uobj.get("user_id") or "")
+                      # Verify /xhr/user inside the real Chromium context (passes Cloudflare 100%)
+                      if not self.user_id:
+                          udata = self._xhr("GET", "/xhr/user")
+                          uobj = (udata.get("data") if isinstance(udata, dict) else None) or udata
+                          self.user_id = str((uobj or {}).get("id") or (uobj or {}).get("user_id") or "")
+                      print(f"[OK] Freepik/Magnific logged in (user_id={self.user_id})")
                       return bool(self.user_id)
-                  return False
+                  except Exception as login_exc:
+                      shot = Path("freepik-login-error.png")
+                      try:
+                          page.screenshot(path=str(shot), full_page=True)
+                          send_telegram_media(shot, f"⚠️ <b>Freepik Login Debug</b>\nURL: <code>{page.url}</code>\nError: <code>{html.escape(str(login_exc)[:260])}</code>")
+                      except Exception:
+                          pass
+                      self.close()
+                      raise
 
               def _make_jpg_preview(self, file_path: Path) -> Optional[Path]:
                   ext = file_path.suffix.lower()
                   jpg_path = file_path.with_suffix(".jpg")
                   if jpg_path.exists():
                       return jpg_path
-                  import subprocess
+                  import shutil, subprocess
                   try:
                       if ext in (".eps", ".ai"):
-                          subprocess.run(
-                              ["gs", "-dSAFER", "-dBATCH", "-dNOPAUSE", "-dEPSCrop", "-sDEVICE=jpeg", "-r300", f"-sOutputFile={jpg_path}", str(file_path)],
-                              check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=90,
-                          )
-                          return jpg_path if jpg_path.exists() else None
+                          gs_bin = shutil.which("gswin64c") or shutil.which("gs")
+                          if gs_bin:
+                              subprocess.run(
+                                  [gs_bin, "-dSAFER", "-dBATCH", "-dNOPAUSE", "-dEPSCrop", "-sDEVICE=jpeg", "-r300", f"-sOutputFile={jpg_path}", str(file_path)],
+                                  check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=90,
+                              )
+                              return jpg_path if jpg_path.exists() else None
                       if ext == ".psd":
                           from PIL import Image
                           with Image.open(file_path) as im:
@@ -3445,13 +4085,10 @@ jobs:
                   return None
 
               def _upload_one_to_gcs(self, local_file: Path, remote_path: str, mime: str) -> None:
-                  sr = self.session.post(
-                      f"{self.BASE}/xhr/upload/session",
-                      json={"path": remote_path, "content_type": mime},
-                      timeout=30,
-                  )
-                  sr.raise_for_status()
-                  session_url = sr.json()["data"]["session_url"]
+                  sr = self._xhr("POST", "/xhr/upload/session", {"path": remote_path, "content_type": mime})
+                  session_url = ((sr.get("data") or {}) if isinstance(sr, dict) else {}).get("session_url")
+                  if not session_url:
+                      raise RuntimeError(f"Freepik /xhr/upload/session returned no session_url: {str(sr)[:200]}")
                   with open(local_file, "rb") as f:
                       put_r = requests.put(
                           session_url,
@@ -3468,7 +4105,7 @@ jobs:
                   asset_type = ct_map.get(content_type.upper(), "photo")
                   remote_main = f"{self.user_id}/{asset_type}/{file_path.name}"
 
-                  # Step 1 & 2: Upload main file (+ JPG preview for vector/psd) via HAR [106]-[109]
+                  # Step 1 & 2: Upload main file (+ JPG preview for vector/psd if available)
                   self._upload_one_to_gcs(file_path, remote_main, mime)
                   stored_path = remote_main
                   if asset_type in ("vector", "psd"):
@@ -3478,26 +4115,26 @@ jobs:
                           self._upload_one_to_gcs(jpg_preview, remote_jpg, "image/jpeg")
                           stored_path = remote_jpg
 
-                  # Step 3: Notify stored (HAR [112])
-                  st_r = self.session.post(
-                      f"{self.BASE}/xhr/upload/stored",
-                      json={"path": stored_path, "asset_type": asset_type},
-                      timeout=30,
-                  )
-                  st_r.raise_for_status()
-                  st_j = st_r.json() or {}
+                  # Step 3: Notify stored via in-browser XHR
+                  st_j = self._xhr("POST", "/xhr/upload/stored", {"path": stored_path, "asset_type": asset_type})
                   asset_id = ((st_j.get("data") or {}).get("asset") or {}).get("id") if isinstance(st_j, dict) else None
                   if not asset_id:
-                      raise RuntimeError(f"Freepik /xhr/upload/stored returned no asset id: {st_r.text[:200]}")
+                      raise RuntimeError(f"Freepik /xhr/upload/stored returned no asset id: {str(st_j)[:200]}")
 
-                  # Step 4: Update title & tags (HAR [124], [125])
+                  # Step 4: Update title & tags
                   clean_kw = [k.strip() for k in keywords if k.strip()][:50]
-                  self.session.post(f"{self.BASE}/xhr/upload/update", json={"ids": [asset_id], "title": title[:200]}, timeout=30).raise_for_status()
-                  self.session.post(f"{self.BASE}/xhr/upload/update", json={"ids": [asset_id], "tags": clean_kw}, timeout=30).raise_for_status()
+                  self._xhr("POST", "/xhr/upload/update", {"ids": [asset_id], "title": title[:200]})
+                  if clean_kw:
+                      self._xhr("POST", "/xhr/upload/update", {"ids": [asset_id], "tags": clean_kw})
 
-                  # Step 5: Submit for review (HAR [127])
-                  sub_r = self.session.post(f"{self.BASE}/xhr/upload/submit", json={"ids": [asset_id]}, timeout=30)
-                  sub_r.raise_for_status()
+                  # Step 5: Submit for review
+                  self._xhr("POST", "/xhr/upload/submit", {"ids": [asset_id]})
+                  try:
+                      if self._page is not None:
+                          self._page.goto(f"{self.BASE}/uploads/in-review", wait_until="domcontentloaded", timeout=25000)
+                          self._page.wait_for_timeout(3500)
+                  except Exception:
+                      pass
                   return {"status": "submitted", "id": asset_id}
 
 
@@ -3514,7 +4151,7 @@ jobs:
                   self.gmail_pass = gmail_pass
                   self.session = requests.Session()
                   self.session.headers.update({
-                      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                      "User-Agent": get_run_fingerprint()["ua"],
                       "Accept": "application/json",
                       "Origin": "https://contributors.vecteezy.com",
                       "Referer": "https://contributors.vecteezy.com/sign_in",
@@ -3711,11 +4348,7 @@ jobs:
               now = datetime.now(DHAKA_TZ)
               start_m = now.replace(day=1).strftime("%Y-%m-%d")
               end_m = now.strftime("%Y-%m-%d")
-              stats = client.session.get(
-                  f"{client.BASE}/xhr/stats",
-                  params={"format": "daily", "license": "all", "typeFile": "all", "dateStart": start_m, "dateEnd": end_m},
-                  timeout=20,
-              ).json()
+              stats = client._xhr("GET", f"/xhr/stats?format=daily&license=all&typeFile=all&dateStart={start_m}&dateEnd={end_m}")
               totals = stats.get("meta", {}).get("totals", {})
 
               # TaxCenter unpaid & paid invoices (HAR Payment.magnific.com [3], [4])
