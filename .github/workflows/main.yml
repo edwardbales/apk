@@ -600,7 +600,12 @@ jobs:
             }
             const notes = [];
             if (!/^\s*DNS\s*=/mi.test(cfg)) { cfg = cfg.replace(/^\s*\[Interface\]\s*$/mi, "[Interface]\nDNS = 1.1.1.1, 8.8.8.8"); notes.push("DNS 1.1.1.1 added"); }
-            if (!/AllowedIPs\s*=.*0\.0\.0\.0\/0/i.test(cfg)) notes.push("AllowedIPs does not cover 0.0.0.0/0 - only part of the traffic will use the tunnel");
+            if (IS_WIN && /^\s*AllowedIPs\s*=.*0\.0\.0\.0\/0/mi.test(cfg)) {
+              cfg = cfg.replace(/^\s*AllowedIPs\s*=.*$/mi, "AllowedIPs = 0.0.0.0/1, 128.0.0.0/1");
+              notes.push("Windows runner fast-route: AllowedIPs -> 0.0.0.0/1, 128.0.0.0/1 (100% IPv4 VPN, no 10m WFP stall)");
+            } else if (!/AllowedIPs\s*=.*(0\.0\.0\.0\/0|0\.0\.0\.0\/1)/i.test(cfg)) {
+              notes.push("AllowedIPs does not cover all IPv4 - only part of the traffic will use the tunnel");
+            }
             // v40.7: keep the UDP path alive - without it NAT on the runner / VPN side can silently drop the tunnel mid-run
             if (!/^\s*PersistentKeepalive\s*=/mi.test(cfg)) { cfg = cfg.replace(/^\s*\[Peer\]\s*$/mi, "[Peer]\nPersistentKeepalive = 25"); notes.push("PersistentKeepalive = 25 added"); }
             if (String(profile.extra || "").trim()) cfg += "\n" + String(profile.extra).replace(/\r\n?/g, "\n").trim();
