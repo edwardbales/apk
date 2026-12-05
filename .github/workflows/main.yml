@@ -915,9 +915,11 @@ jobs:
 
           def load_creds() -> Dict[str, Any]:
               raw = os.getenv("CREDS_JSON", "").strip()
-              if raw:
+              if raw and raw.lower() != "null":
                   try:
-                      return json.loads(raw)
+                      parsed = json.loads(raw)
+                      if isinstance(parsed, dict):
+                          return parsed
                   except Exception as exc:
                       print(f"[WARN] Failed to parse CREDS_JSON: {exc}")
               return {}
@@ -1044,10 +1046,11 @@ jobs:
                       )
                       page = ctx.new_page()
                       try:
-                          page.goto("https://browserleaks.com/ip", wait_until="domcontentloaded", timeout=35000)
-                          page.wait_for_timeout(3500)
+                          page.goto("https://browserleaks.com/ip", wait_until="load", timeout=45000)
+                          page.wait_for_load_state("networkidle", timeout=15000)
+                          page.wait_for_timeout(2500)
                           page.evaluate("window.scrollBy(0, 450)")
-                          page.wait_for_timeout(1500)
+                          page.wait_for_timeout(2000)
                       except Exception as nav_exc:
                           print(f"[WARN] BrowserLeaks clip nav issue: {nav_exc}")
                       v_obj = page.video
@@ -1819,8 +1822,8 @@ jobs:
 
                   r = self.session.get(f"{self.BASE}/xhr/user", timeout=20)
                   if r.status_code == 200:
-                      data = r.json()
-                      uobj = data.get("data") or data
+                      data = r.json() or {}
+                      uobj = (data.get("data") if isinstance(data, dict) else None) or (data if isinstance(data, dict) else {})
                       self.user_id = str(uobj.get("id") or uobj.get("user_id") or "")
                       return bool(self.user_id)
                   return False
@@ -1893,7 +1896,8 @@ jobs:
                       timeout=30,
                   )
                   st_r.raise_for_status()
-                  asset_id = st_r.json().get("data", {}).get("asset", {}).get("id")
+                  st_j = st_r.json() or {}
+                  asset_id = ((st_j.get("data") or {}).get("asset") or {}).get("id") if isinstance(st_j, dict) else None
                   if not asset_id:
                       raise RuntimeError(f"Freepik /xhr/upload/stored returned no asset id: {st_r.text[:200]}")
 
@@ -2316,9 +2320,11 @@ jobs:
 
           def load_creds() -> Dict[str, Any]:
               raw = os.getenv("CREDS_JSON", "").strip()
-              if raw:
+              if raw and raw.lower() != "null":
                   try:
-                      return json.loads(raw)
+                      parsed = json.loads(raw)
+                      if isinstance(parsed, dict):
+                          return parsed
                   except Exception as exc:
                       print(f"[WARN] Failed to parse CREDS_JSON: {exc}")
               return {}
@@ -2445,10 +2451,11 @@ jobs:
                       )
                       page = ctx.new_page()
                       try:
-                          page.goto("https://browserleaks.com/ip", wait_until="domcontentloaded", timeout=35000)
-                          page.wait_for_timeout(3500)
+                          page.goto("https://browserleaks.com/ip", wait_until="load", timeout=45000)
+                          page.wait_for_load_state("networkidle", timeout=15000)
+                          page.wait_for_timeout(2500)
                           page.evaluate("window.scrollBy(0, 450)")
-                          page.wait_for_timeout(1500)
+                          page.wait_for_timeout(2000)
                       except Exception as nav_exc:
                           print(f"[WARN] BrowserLeaks clip nav issue: {nav_exc}")
                       v_obj = page.video
@@ -3220,8 +3227,8 @@ jobs:
 
                   r = self.session.get(f"{self.BASE}/xhr/user", timeout=20)
                   if r.status_code == 200:
-                      data = r.json()
-                      uobj = data.get("data") or data
+                      data = r.json() or {}
+                      uobj = (data.get("data") if isinstance(data, dict) else None) or (data if isinstance(data, dict) else {})
                       self.user_id = str(uobj.get("id") or uobj.get("user_id") or "")
                       return bool(self.user_id)
                   return False
@@ -3294,7 +3301,8 @@ jobs:
                       timeout=30,
                   )
                   st_r.raise_for_status()
-                  asset_id = st_r.json().get("data", {}).get("asset", {}).get("id")
+                  st_j = st_r.json() or {}
+                  asset_id = ((st_j.get("data") or {}).get("asset") or {}).get("id") if isinstance(st_j, dict) else None
                   if not asset_id:
                       raise RuntimeError(f"Freepik /xhr/upload/stored returned no asset id: {st_r.text[:200]}")
 
