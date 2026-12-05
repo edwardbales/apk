@@ -1,0 +1,1226 @@
+name: Stock Content Studio Automation
+run-name: "Stock Content Studio · ${{ inputs.content_filter || 'daily-5' }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      creds_json:
+        description: "Optional JSON credentials payload"
+        required: false
+        default: ""
+      content_filter:
+        description: "Optional contentType filter (PHOTO, VECTOR, VIDEO, MOTION, AUDIO)"
+        required: false
+        default: ""
+      max_files:
+        description: "Max files per daily run (default 5)"
+        required: false
+        default: "5"
+      run_mode:
+        description: "automation or vpn_test"
+        required: false
+        default: "automation"
+      vpn_profile:
+        description: "Optional VPN profile ID override"
+        required: false
+        default: ""
+      proxy_server:
+        description: "HTTP proxy host:port (blank = use Firebase dashboardSettings/vpn/proxy)"
+        required: false
+        default: ""
+      proxy_user:
+        description: "Proxy username"
+        required: false
+        default: ""
+      proxy_pass:
+        description: "Proxy password"
+        required: false
+        default: ""
+      force_run:
+        description: "Skip schedule gate? true/false"
+        required: false
+        default: "false"
+  repository_dispatch:
+    types: [stock-upload, stock-automation]
+  schedule:
+    - cron: "0 4 * * *"  # Daily at 10:00 AM BDT (04:00 UTC)
+
+concurrency:
+  group: stock-content-studio-automation-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  run-stock-automation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Dependencies & Playwright Chromium
+        shell: bash
+        run: |
+          pip install --upgrade pip
+          sudo apt-get update && sudo apt-get install -y ghostscript openvpn wireguard-tools iproute2
+          pip install requests boto3 playwright pillow paramiko
+          playwright install chromium
+
+      - name: Run Direct Backend API Upload & Auto-Submit
+        shell: bash
+        env:
+          FIREBASE_URL: ${{ secrets.FIREBASE_URL }}
+          FIREBASE_SECRET: ${{ secrets.FIREBASE_SECRET }}
+          R2_WORKER_URL: ${{ secrets.R2_WORKER_URL }}
+          R2_AUTH_TOKEN: ${{ secrets.R2_AUTH_TOKEN }}
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN || secrets.TELEGRAM_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID || secrets.TELEGRAM_CHAT_ID }}
+          ADOBE_EMAIL: ${{ secrets.ADOBE_EMAIL }}
+          ADOBE_PASSWORD: ${{ secrets.ADOBE_PASSWORD }}
+          ADOBE_GMAIL_USER: ${{ secrets.ADOBE_GMAIL_USER }}
+          ADOBE_GMAIL_PASS: ${{ secrets.ADOBE_GMAIL_PASS }}
+          GMAIL_USER: ${{ secrets.GMAIL_USER }}
+          GMAIL_PASS: ${{ secrets.GMAIL_PASS }}
+          SHUTTERSTOCK_USER: ${{ secrets.SHUTTERSTOCK_USER }}
+          SHUTTERSTOCK_PASSWORD: ${{ secrets.SHUTTERSTOCK_PASSWORD }}
+          POND5_USER: ${{ secrets.POND5_USER }}
+          POND5_PASSWORD: ${{ secrets.POND5_PASSWORD }}
+          FREEPIK_EMAIL: ${{ secrets.FREEPIK_EMAIL }}
+          FREEPIK_PASSWORD: ${{ secrets.FREEPIK_PASSWORD }}
+          VECTEEZY_EMAIL: ${{ secrets.VECTEEZY_EMAIL }}
+          VECTEEZY_PASSWORD: ${{ secrets.VECTEEZY_PASSWORD }}
+          VECTEEZY_GMAIL_USER: ${{ secrets.VECTEEZY_GMAIL_USER }}
+          VECTEEZY_GMAIL_PASS: ${{ secrets.VECTEEZY_GMAIL_PASS }}
+          VECTEEZY_SFTP_USER: ${{ secrets.VECTEEZY_SFTP_USER }}
+          VECTEEZY_SFTP_PASS: ${{ secrets.VECTEEZY_SFTP_PASS }}
+          CREDS_JSON: ${{ github.event.inputs.creds_json || toJson(github.event.client_payload.creds_json) || '' }}
+          CONTENT_FILTER: ${{ github.event.inputs.content_filter || github.event.client_payload.content_filter || '' }}
+          MAX_FILES_PER_RUN: ${{ github.event.inputs.max_files || github.event.client_payload.max_files || '5' }}
+          RUN_MODE: ${{ github.event.inputs.run_mode || 'automation' }}
+          VPN_PROFILE: ${{ github.event.inputs.vpn_profile || '' }}
+          PROXY_SERVER: ${{ github.event.inputs.proxy_server || '' }}
+          PROXY_USER: ${{ github.event.inputs.proxy_user || '' }}
+          PROXY_PASS: ${{ github.event.inputs.proxy_pass || '' }}
+          FORCE_RUN: ${{ github.event.inputs.force_run || 'false' }}
+        run: |
+          cat > stock_uploader.py <<'STOCK_PY_EOF'
+          #!/usr/bin/env python3
+          """
+          Stock Content Studio — 100% Direct Backend API Upload & Auto-Submit Engine
+          Verified directly against live HAR captures for:
+            1. Adobe Stock   (Presign S3 -> Polling -> indexation/save -> content/submit)
+            2. Shutterstock  (initiateUpload S3 Accelerate -> media/list -> bulk/update -> media/submit)
+            3. Pond5         (Cognito + p5-direct-s3-upload -> my_uploads -> ajax/edit-item/{id}/save)
+          """
+
+          import html
+          import imaplib
+          import email as email_lib
+          import json
+          import mimetypes
+          import os
+          import re
+          import tempfile
+          import time
+          import uuid
+          from datetime import datetime, timezone, timedelta
+          from pathlib import Path
+          from typing import Any, Dict, List, Optional, Tuple
+
+          import boto3
+          from botocore.config import Config
+          import requests
+          from playwright.sync_api import sync_playwright
+
+          DHAKA_TZ = timezone(timedelta(hours=6))
+
+          # ==============================================================================
+          # CONFIG & HELPERS
+          # ==============================================================================
+          FIREBASE_URL = os.getenv("FIREBASE_URL", "https://stock-automation-99ed7-default-rtdb.firebaseio.com").rstrip("/")
+          FIREBASE_SECRET = os.getenv("FIREBASE_SECRET", "")
+          R2_WORKER_URL = os.getenv("R2_WORKER_URL", "https://stock.graphics21-bd.workers.dev").rstrip("/")
+          R2_AUTH_TOKEN = os.getenv("R2_AUTH_TOKEN", "")
+          TG_BOT_TOKEN = os.getenv("TG_BOT_TOKEN", "")
+          TG_CHAT_ID = os.getenv("TG_CHAT_ID", "")
+          CONTENT_FILTER = os.getenv("CONTENT_FILTER", "").strip().lower()
+          ACTIVE_PROXY_CFG: Dict[str, str] = {}
+          MAX_FILES_PER_RUN = int(os.getenv("MAX_FILES_PER_RUN", "5") or "5")
+          ALL_SITES = ["adobe", "shutterstock", "pond5", "freepik"]  # Vecteezy paused until upload HAR is provided
+          PLATFORM_SUPPORT = {
+              "PHOTO": {"adobe", "shutterstock", "pond5", "freepik", "vecteezy"},
+              "VECTOR": {"adobe", "shutterstock", "pond5", "freepik", "vecteezy"},
+              "PSD": {"pond5", "freepik", "vecteezy"},
+              "VIDEO": {"adobe", "shutterstock", "pond5", "freepik", "vecteezy"},
+              "MOTION": {"adobe", "shutterstock", "pond5", "freepik", "vecteezy"},
+              "AUDIO": {"pond5"},
+          }
+          AI_BLOCKED_PLATFORMS = {"shutterstock", "pond5"}
+
+
+          def filter_safe_targets(requested_targets: List[str], content_type: str, is_ai: bool) -> List[str]:
+              ct = (content_type or "VIDEO").upper()
+              allowed = set(PLATFORM_SUPPORT.get(ct, PLATFORM_SUPPORT["VIDEO"]))
+              if is_ai:
+                  allowed -= AI_BLOCKED_PLATFORMS
+              base = [t.lower() for t in requested_targets] if requested_targets else list(ALL_SITES)
+              return [t for t in base if t in allowed and t in ALL_SITES]
+
+
+          def load_creds() -> Dict[str, Any]:
+              raw = os.getenv("CREDS_JSON", "").strip()
+              if raw:
+                  try:
+                      return json.loads(raw)
+                  except Exception as exc:
+                      print(f"[WARN] Failed to parse CREDS_JSON: {exc}")
+              return {}
+
+
+          def send_telegram(text: str) -> None:
+              if not TG_BOT_TOKEN or not TG_CHAT_ID:
+                  return
+              try:
+                  requests.post(
+                      f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage",
+                      json={"chat_id": TG_CHAT_ID, "text": text, "parse_mode": "HTML"},
+                      timeout=15,
+                  )
+              except Exception as exc:
+                  print(f"[WARN] Telegram notify failed: {exc}")
+
+
+          def fb_url(path: str) -> str:
+              base = f"{FIREBASE_URL}/{path.lstrip('/')}.json"
+              return f"{base}?auth={FIREBASE_SECRET}" if FIREBASE_SECRET else base
+
+
+          def fb_get(path: str) -> Any:
+              r = requests.get(fb_url(path), timeout=20)
+              r.raise_for_status()
+              return r.json()
+
+
+          def fb_patch(path: str, payload: Dict[str, Any]) -> None:
+              r = requests.patch(fb_url(path), json=payload, timeout=20)
+              r.raise_for_status()
+
+
+          def r2_download(file_url_or_key: str, dest_path: Path) -> Path:
+              headers = {"X-Auth-Token": R2_AUTH_TOKEN} if R2_AUTH_TOKEN else {}
+              url = file_url_or_key if file_url_or_key.startswith("http") else f"{R2_WORKER_URL}/{file_url_or_key.lstrip('/')}"
+              with requests.get(url, headers=headers, stream=True, timeout=180) as r:
+                  r.raise_for_status()
+                  with open(dest_path, "wb") as f:
+                      for chunk in r.iter_content(chunk_size=1024 * 1024):
+                          if chunk:
+                              f.write(chunk)
+              return dest_path
+
+
+          def r2_delete(file_key: str) -> bool:
+              if not file_key:
+                  return False
+              headers = {"X-Auth-Token": R2_AUTH_TOKEN} if R2_AUTH_TOKEN else {}
+              key = file_key.replace(R2_WORKER_URL, "").lstrip("/")
+              try:
+                  r = requests.delete(f"{R2_WORKER_URL}/{key}", headers=headers, timeout=30)
+                  return r.status_code in (200, 204)
+              except Exception as exc:
+                  print(f"[WARN] R2 delete failed for {key}: {exc}")
+                  return False
+
+
+          def detect_mime_and_type(filename: str) -> Tuple[str, str]:
+              ext = Path(filename).suffix.lower()
+              mime, _ = mimetypes.guess_type(filename)
+              if ext in (".mp4", ".mov", ".webm", ".avi"):
+                  return mime or "video/mp4", "video"
+              if ext in (".mp3", ".wav", ".aiff", ".flac"):
+                  return mime or "audio/mpeg", "audio"
+              if ext in (".eps", ".svg", ".ai"):
+                  return mime or "application/postscript", "vector"
+              return mime or "image/jpeg", "photo"
+
+
+          def fetch_gmail_otp(gmail_user: str, gmail_app_pass: str, sender_hint: str, timeout_sec: int = 90) -> Optional[str]:
+              if not gmail_user or not gmail_app_pass:
+                  return None
+              deadline = time.time() + timeout_sec
+              while time.time() < deadline:
+                  try:
+                      mail = imaplib.IMAP4_SSL("imap.gmail.com")
+                      mail.login(gmail_user, gmail_app_pass)
+                      mail.select("inbox")
+                      status, messages = mail.search(None, f'(FROM "{sender_hint}" UNSEEN)')
+                      if status == "OK" and messages[0]:
+                          latest_id = messages[0].split()[-1]
+                          _, msg_data = mail.fetch(latest_id, "(RFC822)")
+                          raw_msg = email_lib.message_from_bytes(msg_data[0][1])
+                          body = ""
+                          if raw_msg.is_multipart():
+                              for part in raw_msg.walk():
+                                  if part.get_content_type() in ("text/plain", "text/html"):
+                                      body += part.get_payload(decode=True).decode("utf-8", errors="ignore")
+                          else:
+                              body = raw_msg.get_payload(decode=True).decode("utf-8", errors="ignore")
+                          m = re.search(r"\b(\d{6})\b", body)
+                          mail.logout()
+                          if m:
+                              return m.group(1)
+                      mail.logout()
+                  except Exception as exc:
+                      print(f"[WARN] IMAP OTP poll error: {exc}")
+                  time.sleep(5)
+              return None
+
+
+
+
+          # ==============================================================================
+          # VPN TUNNEL HELPER (OpenVPN / WireGuard via Firebase dashboardSettings/vpn)
+          # ==============================================================================
+          def setup_vpn_from_firebase() -> Dict[str, Any]:
+              """STRICT VPN KILL-SWITCH: Automation & Earnings MUST abort immediately if VPN is off or fails to change runner IP."""
+              import subprocess
+              vpn_cfg = fb_get("dashboardSettings/vpn") or {}
+              mode = str(vpn_cfg.get("mode", "none")).lower().strip()
+
+              # Record runner's real pre-VPN IP so we can prove the tunnel actually changed our IP
+              base_ip = ""
+              try:
+                  base_ip = str(requests.get("https://ipinfo.io/json", timeout=10).json().get("ip", "")).strip()
+              except Exception:
+                  pass
+
+              # Configure optional HTTP Proxy inside VPN when keepProxy is ON
+              keep_proxy = bool(vpn_cfg.get("keepProxy", False))
+              p_obj = vpn_cfg.get("proxy") or {}
+              p_server = os.getenv("PROXY_SERVER", "").strip() or str(p_obj.get("server", "")).strip()
+              p_user = os.getenv("PROXY_USER", "").strip() or str(p_obj.get("username", "")).strip()
+              p_pass = os.getenv("PROXY_PASS", "").strip() or str(p_obj.get("password", "")).strip()
+
+              if mode not in ("openvpn", "wireguard"):
+                  msg = "STRICT VPN GUARD: VPN is OFF (mode=none). Automation aborted so no stock site is accessed without VPN."
+                  fb_patch("dashboardSettings/vpn/lastRun", {"mode": mode, "connected": False, "status": "blocked_no_vpn", "error": msg, "updatedAt": datetime.now(DHAKA_TZ).isoformat()})
+                  send_telegram(f"🛑 <b>Stock Content Studio Blocked</b>\n{msg}")
+                  raise RuntimeError(msg)
+
+              profiles = vpn_cfg.get("profiles") or {}
+              active_id = os.getenv("VPN_PROFILE", "").strip() or str(vpn_cfg.get("activeProfileId", "")).strip()
+              prof = profiles.get(active_id) if isinstance(profiles, dict) else None
+              if not isinstance(prof, dict) or not str(prof.get("config", "")).strip():
+                  msg = f"STRICT VPN GUARD: Active VPN profile '{active_id}' is missing or empty. Automation aborted."
+                  fb_patch("dashboardSettings/vpn/lastRun", {"mode": mode, "connected": False, "status": "failed", "error": msg, "updatedAt": datetime.now(DHAKA_TZ).isoformat()})
+                  send_telegram(f"🛑 <b>Stock Content Studio VPN Failed</b>\n{msg}")
+                  raise RuntimeError(msg)
+
+              cfg_text = str(prof["config"]).strip()
+              vpn_dir = Path("/tmp/scs_vpn")
+              vpn_dir.mkdir(parents=True, exist_ok=True)
+
+              tunnel_up = False
+              if mode == "openvpn":
+                  ovpn = vpn_dir / "client.ovpn"
+                  user = str(prof.get("username", "")).strip()
+                  pw = str(prof.get("password", "")).strip()
+                  if user and pw:
+                      auth_f = vpn_dir / "auth.txt"
+                      auth_f.write_text(f"{user}\n{pw}\n", encoding="utf-8")
+                      os.chmod(auth_f, 0o600)
+                      if "auth-user-pass" in cfg_text:
+                          cfg_text = re.sub(r"auth-user-pass.*", f"auth-user-pass {auth_f}", cfg_text)
+                      else:
+                          cfg_text += f"\nauth-user-pass {auth_f}\n"
+                  ovpn.write_text(cfg_text, encoding="utf-8")
+                  subprocess.run(["sudo", "openvpn", "--config", str(ovpn), "--daemon", "--log", "/tmp/scs_vpn/ovpn.log"], check=True)
+                  for _ in range(30):
+                      chk = subprocess.run(["ip", "addr", "show", "tun0"], capture_output=True, text=True)
+                      if chk.returncode == 0 and "inet " in chk.stdout:
+                          tunnel_up = True
+                          break
+                      time.sleep(1)
+              elif mode == "wireguard":
+                  wg_conf = Path("/tmp/scs_vpn/scs0.conf")
+                  wg_conf.write_text(cfg_text + "\n", encoding="utf-8")
+                  subprocess.run(["sudo", "cp", str(wg_conf), "/etc/wireguard/scs0.conf"], check=True)
+                  subprocess.run(["sudo", "chmod", "600", "/etc/wireguard/scs0.conf"], check=True)
+                  subprocess.run(["sudo", "wg-quick", "up", "scs0"], check=True)
+                  time.sleep(3)
+                  chk = subprocess.run(["ip", "addr", "show", "scs0"], capture_output=True, text=True)
+                  tunnel_up = chk.returncode == 0
+
+              if p_server and keep_proxy:
+                  raw_srv = p_server if "://" in p_server else f"http://{p_server}"
+                  ACTIVE_PROXY_CFG["server"] = raw_srv
+                  if p_user:
+                      ACTIVE_PROXY_CFG["username"] = p_user
+                      ACTIVE_PROXY_CFG["password"] = p_pass
+                      scheme, rest = raw_srv.split("://", 1)
+                      proxy_url = f"{scheme}://{p_user}:{p_pass}@{rest}"
+                  else:
+                      proxy_url = raw_srv
+                  os.environ["HTTP_PROXY"] = proxy_url
+                  os.environ["HTTPS_PROXY"] = proxy_url
+
+              # Verify external IP actually changed through the VPN tunnel
+              ip_info = {}
+              try:
+                  ip_info = requests.get("https://ipinfo.io/json", timeout=15).json()
+              except Exception:
+                  pass
+              new_ip = str(ip_info.get("ip", "")).strip()
+
+              if not tunnel_up or not new_ip or (base_ip and new_ip == base_ip):
+                  msg = f"STRICT VPN GUARD: Tunnel failed verification (tunnel_up={tunnel_up}, base_ip={base_ip}, new_ip={new_ip}). Automation aborted."
+                  fb_patch("dashboardSettings/vpn/lastRun", {"mode": mode, "connected": False, "status": "failed", "ip": new_ip, "error": msg, "updatedAt": datetime.now(DHAKA_TZ).isoformat()})
+                  send_telegram(f"🛑 <b>Stock Content Studio VPN Failed</b>\n{msg}")
+                  raise RuntimeError(msg)
+
+              result = {
+                  "mode": mode,
+                  "status": "connected",
+                  "profileId": active_id,
+                  "profileName": prof.get("name", active_id),
+                  "connected": True,
+                  "ip": new_ip,
+                  "country": ip_info.get("country", ""),
+                  "city": ip_info.get("city", ""),
+                  "org": ip_info.get("org", ""),
+                  "updatedAt": datetime.now(DHAKA_TZ).isoformat(),
+              }
+              fb_patch("dashboardSettings/vpn/lastRun", result)
+              print(f"[VPN] STRICT GUARD PASSED ({mode}): {base_ip} -> {new_ip} ({result['city']}, {result['country']})")
+              return result
+
+
+          # ==============================================================================
+          # 1. ADOBE STOCK CLIENT (HAR-VERIFIED)
+          # ==============================================================================
+          class AdobeStockClient:
+              BASE = "https://contributor.stock.adobe.com/en"
+
+              def __init__(self, email_addr: str, password: str, gmail_user: str = "", gmail_pass: str = ""):
+                  self.email = email_addr
+                  self.password = password
+                  self.gmail_user = gmail_user
+                  self.gmail_pass = gmail_pass
+                  self.session = requests.Session()
+                  self.session.headers.update({
+                      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                      "Accept": "application/json",
+                      "X-Requested-With": "XMLHTTPRequest",
+                      "Origin": "https://contributor.stock.adobe.com",
+                      "Referer": "https://contributor.stock.adobe.com/en/uploads",
+                  })
+
+              def login(self) -> bool:
+                  with sync_playwright() as p:
+                      browser = p.chromium.launch(headless=True, args=["--disable-blink-features=AutomationControlled"], proxy=ACTIVE_PROXY_CFG if ACTIVE_PROXY_CFG else None)
+                      ctx = browser.new_context(viewport={"width": 1366, "height": 768})
+                      page = ctx.new_page()
+                      page.goto("https://contributor.stock.adobe.com/en", wait_until="domcontentloaded", timeout=60000)
+
+                      # Trigger Adobe IMS Sign-In if redirected or button visible
+                      if "adobelogin.com" not in page.url and "auth.services.adobe.com" not in page.url:
+                          sign_in = page.locator("a:has-text('Sign in'), button:has-text('Sign in')").first
+                          if sign_in.count() > 0:
+                              sign_in.click()
+                              page.wait_for_load_state("networkidle", timeout=30000)
+
+                      if "auth.services.adobe.com" in page.url or "adobelogin.com" in page.url:
+                          page.fill("input[type='email'], input[name='username']", self.email)
+                          page.click("button[type='submit'], button[data-id='EmailPage-ContinueButton']")
+                          page.wait_for_timeout(3000)
+
+                          # Handle optional Email OTP challenge
+                          otp_input = page.locator("input[name='code'], input[data-id*='CodeInput']")
+                          if otp_input.count() > 0 and otp_input.first.is_visible():
+                              otp = fetch_gmail_otp(self.gmail_user, self.gmail_pass, "adobe")
+                              if otp:
+                                  otp_input.first.fill(otp)
+                                  page.click("button[type='submit']")
+                                  page.wait_for_timeout(3000)
+
+                          pw_input = page.locator("input[type='password']")
+                          if pw_input.count() > 0 and pw_input.first.is_visible():
+                              pw_input.first.fill(self.password)
+                              page.click("button[type='submit'], button[data-id='PasswordPage-ContinueButton']")
+
+                          page.wait_for_url("**/contributor.stock.adobe.com/**", timeout=60000)
+
+                      for c in ctx.cookies():
+                          self.session.cookies.set(c["name"], c["value"], domain=c["domain"], path=c["path"])
+                      browser.close()
+
+                  # Verify session via overview stats endpoint from HAR [268]
+                  r = self.session.get(f"{self.BASE}/user/statistics/overview?time_range=year", timeout=20)
+                  return r.status_code == 200
+
+              def upload_and_submit(self, file_path: Path, title: str, keywords: List[str], category: str = "10432", is_ai: bool = False) -> Dict[str, Any]:
+                  mime, _ = detect_mime_and_type(file_path.name)
+                  upload_uuid = str(uuid.uuid4())
+
+                  # Step 1: Presign S3 POST (HAR [562])
+                  r = self.session.get(
+                      f"{self.BASE}/uploads/presign",
+                      params={"m": "1", "contentType": mime, "originalName": file_path.name, "uploadId": upload_uuid},
+                      timeout=30,
+                  )
+                  r.raise_for_status()
+                  presign = r.json()["preSignedPostData"]
+
+                  # Step 2: Direct Multipart POST to S3 (HAR [568])
+                  with open(file_path, "rb") as f:
+                      s3_res = requests.post(
+                          presign["url"],
+                          data=presign["fields"],
+                          files={"file": (file_path.name, f, mime)},
+                          timeout=300,
+                      )
+                  if s3_res.status_code not in (200, 201, 204):
+                      raise RuntimeError(f"Adobe S3 upload failed: HTTP {s3_res.status_code}")
+
+                  # Step 3: Poll until processed (HAR [575]-[586])
+                  content = None
+                  for _ in range(45):
+                      pr = self.session.get(f"{self.BASE}/content/{upload_uuid}/polling?m=1", timeout=20)
+                      if pr.status_code == 200 and pr.text.strip():
+                          content = pr.json().get("content")
+                          if content and content.get("id"):
+                              break
+                      time.sleep(4)
+                  if not content:
+                      raise TimeoutError("Adobe Stock ingestion polling timed out")
+
+                  content_id = content["id"]
+                  content_type = content.get("contentType", 4)
+                  cat_val = str(category or content.get("category") or "10432")
+                  clean_kw = [k.strip() for k in keywords if k.strip()][:49]
+
+                  custom_fields = []
+                  if is_ai:
+                      custom_fields.append({"name": "is_generative_ai", "value": True})
+
+                  # Step 4: Save metadata (HAR [606])
+                  save_payload = [{
+                      "category": cat_val,
+                      "contentType": content_type,
+                      "contentUuid": upload_uuid,
+                      "id": content_id,
+                      "keywords": clean_kw,
+                      "language": 1,
+                      "releases": [],
+                      "hasReleases": False,
+                      "status": content.get("status", "state_uploaded"),
+                      "title": title[:200],
+                      "customMetadataFields": custom_fields,
+                      "countryId": content.get("countryId", 50),
+                  }]
+                  sr = self.session.post(f"{self.BASE}/indexation/save?m=1", json=save_payload, timeout=30)
+                  sr.raise_for_status()
+                  save_data = sr.json()
+                  if content_id not in save_data.get("successIds", []):
+                      raise RuntimeError(f"Adobe indexation/save failed: {save_data}")
+
+                  # Step 5: Submit for moderation (HAR [631])
+                  submit_payload = {
+                      "contentIdentifiers": [{
+                          "id": content_id,
+                          "uuid": upload_uuid,
+                          "category": cat_val,
+                          "title": title[:200],
+                      }],
+                      "isResubmitting": False,
+                      "keywordsMap": {str(content_id): clean_kw},
+                  }
+                  sub_r = self.session.post(f"{self.BASE}/content/submit?m=1", json=submit_payload, timeout=30)
+                  sub_r.raise_for_status()
+                  sub_data = sub_r.json()
+                  if content_id not in sub_data.get("successIds", []):
+                      raise RuntimeError(f"Adobe content/submit failed (check captcha/fields): {sub_data}")
+
+                  return {"status": "submitted", "id": content_id, "uuid": upload_uuid}
+
+
+          # ==============================================================================
+          # 2. SHUTTERSTOCK CLIENT (HAR-VERIFIED)
+          # ==============================================================================
+          class ShutterstockClient:
+              BASE = "https://submit.shutterstock.com/api/next"
+
+              def __init__(self, username: str, password: str):
+                  self.username = username
+                  self.password = password
+                  self.session = requests.Session()
+                  self.session.headers.update({
+                      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                      "Accept": "application/json",
+                      "Origin": "https://submit.shutterstock.com",
+                      "Referer": "https://submit.shutterstock.com/dashboard",
+                      "x-end-app-name": "contributor-web",
+                  })
+
+              def login(self) -> bool:
+                  with sync_playwright() as p:
+                      browser = p.chromium.launch(headless=True, args=["--disable-blink-features=AutomationControlled"], proxy=ACTIVE_PROXY_CFG if ACTIVE_PROXY_CFG else None)
+                      ctx = browser.new_context(viewport={"width": 1366, "height": 768})
+                      page = ctx.new_page()
+                      page.goto("https://submit.shutterstock.com/login?landing_page=%2Fdashboard&hl=en", wait_until="domcontentloaded", timeout=60000)
+                      page.wait_for_selector("input[name='username'], input[type='email']", timeout=30000)
+                      page.fill("input[name='username'], input[type='email']", self.username)
+                      page.fill("input[name='password'], input[type='password']", self.password)
+                      page.click("button[type='submit']")
+                      page.wait_for_url("**/submit.shutterstock.com/dashboard**", timeout=60000)
+
+                      for c in ctx.cookies():
+                          self.session.cookies.set(c["name"], c["value"], domain=c["domain"], path=c["path"])
+                      browser.close()
+
+                  # Verify session via earnings header (HAR [74])
+                  r = self.session.get(f"{self.BASE}/v2/earnings/header", timeout=20)
+                  return r.status_code == 200
+
+              def upload_and_submit(self, file_path: Path, title: str, keywords: List[str], categories: Optional[List[str]] = None) -> Dict[str, Any]:
+                  mime, mtype = detect_mime_and_type(file_path.name)
+                  upload_type = "video" if mtype == "video" else "photo"
+
+                  # Step 1: Get STS credentials + S3 bucket/keyPrefix (HAR [283])
+                  r = self.session.get(f"{self.BASE}/media/initiateUpload", params={"uploadType": upload_type}, timeout=30)
+                  r.raise_for_status()
+                  init_data = r.json()
+                  aws_cfg = init_data["awsClientConfig"]
+                  bucket = init_data["bucket"]
+                  key_prefix = init_data["keyPrefix"].rstrip("/")
+                  metadata = {str(k): str(v) for k, v in init_data.get("metadata", {}).items()}
+
+                  # Step 2: Direct S3 Accelerate Multipart Upload (HAR [284]-[336])
+                  s3 = boto3.client(
+                      "s3",
+                      aws_access_key_id=aws_cfg["accessKeyId"],
+                      aws_secret_access_key=aws_cfg["secretAccessKey"],
+                      aws_session_token=aws_cfg["sessionToken"],
+                      config=Config(s3={"use_accelerate_endpoint": bool(aws_cfg.get("useAccelerateEndpoint", True))}),
+                  )
+                  s3_key = f"{key_prefix}/{file_path.name}"
+                  s3.upload_file(
+                      str(file_path),
+                      bucket,
+                      s3_key,
+                      ExtraArgs={"ContentType": mime, "Metadata": metadata},
+                  )
+
+                  # Step 3: Poll ingested media list (HAR [545])
+                  media_id = None
+                  for _ in range(45):
+                      lr = self.session.get(
+                          f"{self.BASE}/media/list",
+                          params={
+                              "mediaType": upload_type,
+                              "workflowStatus": "ingested",
+                              "includeMediumThumb": "true",
+                              "page": "1",
+                              "perPage": "100",
+                              "normalize": "true",
+                              "order": "newest",
+                          },
+                          timeout=20,
+                      )
+                      if lr.status_code == 200:
+                          for item in lr.json().get("data", []):
+                              if item.get("originalFilename") == file_path.name or item.get("uploadedFilename") == file_path.name:
+                                  media_id = item.get("id")
+                                  break
+                      if media_id:
+                          break
+                      time.sleep(5)
+                  if not media_id:
+                      raise TimeoutError("Shutterstock ingestion polling timed out")
+
+                  # Step 4: Save metadata via bulk/update (HAR [558])
+                  clean_kw = [k.strip() for k in keywords if k.strip()][:50]
+                  cats = [str(c) for c in (categories or ["4"])][:2]
+                  update_payload = {
+                      "ids": [media_id],
+                      "updateBody": [{
+                          "id": media_id,
+                          "description": title[:200],
+                          "categories": cats,
+                          "releases": [],
+                          "keywords": clean_kw,
+                          "is_adult": False,
+                          "submitter_note": "",
+                      }],
+                  }
+                  ur = self.session.post(f"{self.BASE}/media/bulk/update", json=update_payload, timeout=30)
+                  ur.raise_for_status()
+                  if ur.json().get("summary", {}).get("failedCount", 0) > 0:
+                      raise RuntimeError(f"Shutterstock bulk/update failed: {ur.json()}")
+
+                  # Step 5: Submit for review (HAR [565])
+                  submit_payload = {
+                      "media": [{"mediaType": upload_type, "mediaId": media_id}],
+                      "skipSpellcheck": True,
+                      "preview": "false",
+                  }
+                  sr = self.session.post(f"{self.BASE}/media/submit", json=submit_payload, timeout=30)
+                  sr.raise_for_status()
+                  sub_data = sr.json()
+                  if not sub_data.get("success"):
+                      raise RuntimeError(f"Shutterstock media/submit failed: {sub_data}")
+
+                  return {"status": "submitted", "id": media_id}
+
+
+          # ==============================================================================
+          # 3. POND5 CLIENT (HAR-VERIFIED)
+          # ==============================================================================
+          class Pond5Client:
+              BASE = "https://www.pond5.com"
+              COGNITO_POOL_ID = "us-east-1:9d2f7986-c9c6-49e6-9f26-1c3bdfb9f5e4"
+              S3_BUCKET = "p5-direct-s3-upload"
+
+              def __init__(self, username: str, password: str):
+                  self.username = username
+                  self.password = password
+                  self.user_id: Optional[str] = None
+                  self.account_username: str = username
+                  self.access_token: str = ""
+                  self.session = requests.Session()
+                  self.session.headers.update({
+                      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                      "Accept": "application/json, text/*",
+                      "Origin": self.BASE,
+                      "Referer": f"{self.BASE}/",
+                  })
+
+              def login(self) -> bool:
+                  # Step 1: Direct Login API (HAR [013])
+                  r = self.session.post(
+                      f"{self.BASE}/ajax/user/login/",
+                      files={"username": (None, self.username), "password": (None, self.password)},
+                      timeout=30,
+                  )
+                  if r.status_code == 200:
+                      data = r.json()
+                      info = data.get("info") or {}
+                      if info.get("userId"):
+                          self.user_id = str(info["userId"])
+                          self.account_username = info.get("username", self.username)
+                          self._refresh_access_token()
+                          return True
+
+                  # Fallback via Playwright if DataDome challenges direct POST
+                  with sync_playwright() as p:
+                      browser = p.chromium.launch(headless=True, args=["--disable-blink-features=AutomationControlled"], proxy=ACTIVE_PROXY_CFG if ACTIVE_PROXY_CFG else None)
+                      ctx = browser.new_context(viewport={"width": 1366, "height": 768})
+                      page = ctx.new_page()
+                      page.goto(f"{self.BASE}/", wait_until="domcontentloaded", timeout=60000)
+                      page.click("a:has-text('Log in'), button:has-text('Log in')")
+                      page.fill("input[name='username']", self.username)
+                      page.fill("input[name='password']", self.password)
+                      page.click("button[type='submit']")
+                      page.wait_for_timeout(5000)
+                      for c in ctx.cookies():
+                          self.session.cookies.set(c["name"], c["value"], domain=c["domain"], path=c["path"])
+                      browser.close()
+
+                  self._refresh_access_token()
+                  bal = self.session.get(f"{self.BASE}/ajax/user/balance", timeout=20)
+                  return bal.status_code == 200
+
+              def _refresh_access_token(self) -> None:
+                  r = self.session.get(f"{self.BASE}/index.php?page=my_uploads", timeout=30)
+                  m = re.search(r"['\"]X-Access-Token['\"]\s*:\s*['\"]([^'\"]+)['\"]", r.text, re.I)
+                  if m:
+                      self.access_token = m.group(1)
+                      self.session.headers["x-access-token"] = self.access_token
+                  if not self.user_id:
+                      um = re.search(r'"userId"\s*:\s*"?(\d+)"?', r.text)
+                      if um:
+                          self.user_id = um.group(1)
+
+              def upload_and_submit(
+                  self,
+                  file_path: Path,
+                  title: str,
+                  description: str,
+                  keywords: List[str],
+                  includes_audio: str = "no",
+                  seamless_looping: str = "no",
+                  price: str = "89",
+              ) -> Dict[str, Any]:
+                  mime, _ = detect_mime_and_type(file_path.name)
+                  ext = file_path.suffix.lstrip(".") or "mp4"
+                  s3_key = f"media/{uuid.uuid4().hex}.{ext}"
+
+                  # Step 1: AWS Cognito Identity Pool -> Temp Creds (HAR [716]-[719])
+                  cog = boto3.client("cognito-identity", region_name="us-east-1")
+                  ident_id = cog.get_id(IdentityPoolId=self.COGNITO_POOL_ID)["IdentityId"]
+                  creds = cog.get_credentials_for_identity(IdentityId=ident_id)["Credentials"]
+
+                  # Step 2: Direct S3 Multipart Upload with Pond5 Metadata (HAR [720]-[768])
+                  s3 = boto3.client(
+                      "s3",
+                      region_name="us-east-1",
+                      aws_access_key_id=creds["AccessKeyId"],
+                      aws_secret_access_key=creds["SecretKey"],
+                      aws_session_token=creds["SessionToken"],
+                  )
+                  s3.upload_file(
+                      str(file_path),
+                      self.S3_BUCKET,
+                      s3_key,
+                      ExtraArgs={
+                          "ACL": "private",
+                          "ContentType": f"{mime}; charset=UTF-8",
+                          "Metadata": {
+                              "file_size": str(file_path.stat().st_size),
+                              "name": file_path.name,
+                              "origin": self.BASE,
+                              "original_filename": file_path.name,
+                              "type": mime,
+                              "user_id": str(self.user_id or ""),
+                              "username": self.account_username,
+                          },
+                      },
+                  )
+
+                  # Step 3: Poll my_uploads for processed item_id (HAR [1659])
+                  item_id = None
+                  stem = file_path.stem
+                  for _ in range(45):
+                      ur = self.session.post(
+                          f"{self.BASE}/index.php?page=my_uploads",
+                          data={
+                              "prefs_submit": "1",
+                              "kux_filter_search": stem[:40],
+                              "status": "needs_edit",
+                              "in_public_bin": "",
+                              "max_per_page": "50",
+                              "media_type": "",
+                          },
+                          timeout=30,
+                      )
+                      ids = re.findall(r"/edit-item/(\d+)", ur.text)
+                      if ids:
+                          item_id = ids[0]
+                          break
+                      time.sleep(6)
+                  if not item_id:
+                      raise TimeoutError("Pond5 my_uploads polling timed out")
+
+                  # Step 4: Load edit-item page to extract CSRF token & keyword_snapshot (HAR [1770])
+                  er = self.session.get(f"{self.BASE}/edit-item/{item_id}", timeout=30)
+                  er.raise_for_status()
+                  unesc = html.unescape(er.text)
+
+                  tok_m = re.search(r'"name"\s*:\s*"token"\s*,\s*"value"\s*:\s*"([^"]+)"', unesc)
+                  ks_m = re.search(r'"name"\s*:\s*"keyword_snapshot"\s*,\s*"value"\s*:\s*"([^"]+)"', unesc)
+                  form_token = tok_m.group(1) if tok_m else ""
+                  keyword_snapshot = ks_m.group(1) if ks_m else ""
+
+                  # Step 5: Save & Submit for Review (HAR [1882])
+                  kw_str = ",".join([k.strip() for k in keywords if k.strip()][:50])
+                  form_fields = {
+                      "token": (None, form_token),
+                      "submit_what": (None, "Save and Submit for Review"),
+                      "single_use_license": (None, "f"),
+                      "keyword_snapshot": (None, keyword_snapshot),
+                      "name": (None, title[:200]),
+                      "description": (None, (description or title)[:500]),
+                      "media_created_at_int_yyyy": (None, "-1"),
+                      "media_created_at_int_mm": (None, "-1"),
+                      "media_created_at_int_dd": (None, "-1"),
+                      "location_city": (None, ""),
+                      "location_country": (None, ""),
+                      "media_source": (None, ""),
+                      "includes_audio": (None, includes_audio),
+                      "seamless_looping": (None, seamless_looping),
+                      "pricing_logic": (None, "auto"),
+                      "price": (None, str(price)),
+                      "pricing_manual1": (None, str(price)),
+                      "free_clip": (None, "no"),
+                      "keywords": (None, kw_str),
+                      "tagskeywords": (None, kw_str),
+                      "use_textarea": (None, "on"),
+                      "notes_for_you": (None, ""),
+                      "curator_note": (None, ""),
+                      "after_submit": (None, "u"),
+                      "_editor_request_id": (None, uuid.uuid4().hex),
+                  }
+                  sr = self.session.post(
+                      f"{self.BASE}/ajax/edit-item/{item_id}/save",
+                      files=form_fields,
+                      headers={"Referer": f"{self.BASE}/edit-item/{item_id}"},
+                      timeout=30,
+                  )
+                  sr.raise_for_status()
+                  res_json = sr.json()
+                  if res_json.get("has_error"):
+                      raise RuntimeError(f"Pond5 save/submit returned error: {res_json}")
+
+                  return {"status": "submitted", "id": item_id}
+
+
+
+
+          # ==============================================================================
+          # 4. FREEPIK / MAGNIFIC CLIENT (HAR-VERIFIED DIRECT GCS SIGNED PUT + XHR API)
+          # ==============================================================================
+          class FreepikClient:
+              BASE = "https://contributor.magnific.com"
+              TAX_BASE = "https://taxcenter.magnific.com"
+
+              def __init__(self, email_addr: str, password: str):
+                  self.email = email_addr
+                  self.password = password
+                  self.user_id: Optional[str] = None
+                  self.session = requests.Session()
+                  self.session.headers.update({
+                      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                      "Accept": "application/json, text/plain, */*",
+                      "Origin": self.BASE,
+                      "Referer": f"{self.BASE}/dashboard",
+                  })
+
+              def login(self) -> bool:
+                  with sync_playwright() as p:
+                      browser = p.chromium.launch(headless=True, args=["--disable-blink-features=AutomationControlled"], proxy=ACTIVE_PROXY_CFG if ACTIVE_PROXY_CFG else None)
+                      ctx = browser.new_context(viewport={"width": 1366, "height": 768})
+                      page = ctx.new_page()
+                      page.goto("https://www.magnific.com/log-in?client_id=magnific_contributor&lang=en", wait_until="domcontentloaded", timeout=60000)
+                      page.wait_for_selector("input[type='email'], input[name='email']", timeout=30000)
+                      page.fill("input[type='email'], input[name='email']", self.email)
+                      page.fill("input[type='password'], input[name='password']", self.password)
+                      page.click("button[type='submit']")
+                      page.wait_for_url("**/contributor.magnific.com/**", timeout=60000)
+                      for c in ctx.cookies():
+                          self.session.cookies.set(c["name"], c["value"], domain=c["domain"], path=c["path"])
+                      browser.close()
+
+                  r = self.session.get(f"{self.BASE}/xhr/user", timeout=20)
+                  if r.status_code == 200:
+                      data = r.json()
+                      uobj = data.get("data") or data
+                      self.user_id = str(uobj.get("id") or uobj.get("user_id") or "")
+                      return bool(self.user_id)
+                  return False
+
+              def _make_jpg_preview(self, file_path: Path) -> Optional[Path]:
+                  ext = file_path.suffix.lower()
+                  jpg_path = file_path.with_suffix(".jpg")
+                  if jpg_path.exists():
+                      return jpg_path
+                  import subprocess
+                  try:
+                      if ext in (".eps", ".ai"):
+                          subprocess.run(
+                              ["gs", "-dSAFER", "-dBATCH", "-dNOPAUSE", "-dEPSCrop", "-sDEVICE=jpeg", "-r300", f"-sOutputFile={jpg_path}", str(file_path)],
+                              check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=90,
+                          )
+                          return jpg_path if jpg_path.exists() else None
+                      if ext == ".psd":
+                          from PIL import Image
+                          with Image.open(file_path) as im:
+                              im.convert("RGB").save(jpg_path, "JPEG", quality=92)
+                          return jpg_path if jpg_path.exists() else None
+                  except Exception as exc:
+                      print(f"[WARN] Freepik preview generation failed for {file_path.name}: {exc}")
+                  return None
+
+              def _upload_one_to_gcs(self, local_file: Path, remote_path: str, mime: str) -> None:
+                  sr = self.session.post(
+                      f"{self.BASE}/xhr/upload/session",
+                      json={"path": remote_path, "content_type": mime},
+                      timeout=30,
+                  )
+                  sr.raise_for_status()
+                  session_url = sr.json()["data"]["session_url"]
+                  with open(local_file, "rb") as f:
+                      put_r = requests.put(
+                          session_url,
+                          data=f,
+                          headers={"Content-Type": mime, "x-goog-resumable": "start"},
+                          timeout=300,
+                      )
+                      if put_r.status_code in (200, 201) and put_r.headers.get("Location"):
+                          # Resumable upload handshake -> PUT actual bytes to Location
+                          loc = put_r.headers["Location"]
+                          f.seek(0)
+                          put_r = requests.put(loc, data=f, headers={"Content-Type": mime}, timeout=300)
+                      if put_r.status_code not in (200, 201, 204):
+                          raise RuntimeError(f"Freepik GCS PUT failed: HTTP {put_r.status_code}")
+
+              def upload_and_submit(self, file_path: Path, title: str, keywords: List[str], content_type: str = "VECTOR") -> Dict[str, Any]:
+                  mime, _ = detect_mime_and_type(file_path.name)
+                  ct_map = {"VECTOR": "vector", "PSD": "psd", "PHOTO": "photo", "VIDEO": "video", "MOTION": "video"}
+                  asset_type = ct_map.get(content_type.upper(), "photo")
+                  remote_main = f"{self.user_id}/{asset_type}/{file_path.name}"
+
+                  # Step 1 & 2: Upload main file (+ JPG preview for vector/psd) via HAR [106]-[109]
+                  self._upload_one_to_gcs(file_path, remote_main, mime)
+                  stored_path = remote_main
+                  if asset_type in ("vector", "psd"):
+                      jpg_preview = self._make_jpg_preview(file_path)
+                      if jpg_preview:
+                          remote_jpg = f"{self.user_id}/{asset_type}/{jpg_preview.name}"
+                          self._upload_one_to_gcs(jpg_preview, remote_jpg, "image/jpeg")
+                          stored_path = remote_jpg
+
+                  # Step 3: Notify stored (HAR [112])
+                  st_r = self.session.post(
+                      f"{self.BASE}/xhr/upload/stored",
+                      json={"path": stored_path, "asset_type": asset_type},
+                      timeout=30,
+                  )
+                  st_r.raise_for_status()
+                  asset_id = st_r.json().get("data", {}).get("asset", {}).get("id")
+                  if not asset_id:
+                      raise RuntimeError(f"Freepik /xhr/upload/stored returned no asset id: {st_r.text[:200]}")
+
+                  # Step 4: Update title & tags (HAR [124], [125])
+                  clean_kw = [k.strip() for k in keywords if k.strip()][:50]
+                  self.session.post(f"{self.BASE}/xhr/upload/update", json={"ids": [asset_id], "title": title[:200]}, timeout=30).raise_for_status()
+                  self.session.post(f"{self.BASE}/xhr/upload/update", json={"ids": [asset_id], "tags": clean_kw}, timeout=30).raise_for_status()
+
+                  # Step 5: Submit for review (HAR [127])
+                  sub_r = self.session.post(f"{self.BASE}/xhr/upload/submit", json={"ids": [asset_id]}, timeout=30)
+                  sub_r.raise_for_status()
+                  return {"status": "submitted", "id": asset_id}
+
+
+          # ==============================================================================
+          # 5. VECTEEZY CLIENT (HAR-VERIFIED LOGIN + 2FA OTP + LIVE EARNINGS)
+          # ==============================================================================
+          class VecteezyClient:
+              BASE = "https://contributors.vecteezy.com/api/v1"
+
+              def __init__(self, email_addr: str, password: str, gmail_user: str = "", gmail_pass: str = ""):
+                  self.email = email_addr
+                  self.password = password
+                  self.gmail_user = gmail_user
+                  self.gmail_pass = gmail_pass
+                  self.session = requests.Session()
+                  self.session.headers.update({
+                      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                      "Accept": "application/json",
+                      "Origin": "https://contributors.vecteezy.com",
+                      "Referer": "https://contributors.vecteezy.com/sign_in",
+                  })
+
+              def login(self) -> bool:
+                  # Step 1: Direct API Login (HAR [0001])
+                  r = self.session.post(
+                      f"{self.BASE}/session",
+                      json={"user": {"email": self.email, "password": self.password}},
+                      timeout=30,
+                  )
+                  if r.status_code not in (200, 201):
+                      return False
+                  data = r.json()
+                  # Step 2: Handle 2FA OTP via Gmail IMAP if required (HAR [0003])
+                  if data.get("two_factor_required") or not data.get("id"):
+                      otp = fetch_gmail_otp(self.gmail_user, self.gmail_pass, "vecteezy")
+                      if otp:
+                          r2 = self.session.post(f"{self.BASE}/session/two_factor", json={"otp_attempt": otp}, timeout=30)
+                          if r2.status_code not in (200, 201):
+                              return False
+                  check = self.session.get(f"{self.BASE}/finance/account_summaries", timeout=20)
+                  return check.status_code == 200
+
+              def upload_and_submit(self, file_path: Path, title: str, keywords: List[str]) -> Dict[str, Any]:
+                  # SFTP upload if credentials provided (web /portfolio/upload was 503 during HAR capture)
+                  sftp_user = os.getenv("VECTEEZY_SFTP_USER", "")
+                  sftp_pass = os.getenv("VECTEEZY_SFTP_PASS", "")
+                  if not sftp_user or not sftp_pass:
+                      raise RuntimeError("Vecteezy web upload HAR returned 503; set VECTEEZY_SFTP_USER/PASS or provide upload HAR")
+                  import paramiko
+                  transport = paramiko.Transport(("sftp.vecteezy.com", 22))
+                  transport.connect(username=sftp_user, password=sftp_pass)
+                  sftp = paramiko.SFTPClient.from_transport(transport)
+                  sftp.put(str(file_path), file_path.name)
+                  sftp.close()
+                  transport.close()
+                  return {"status": "uploaded_sftp", "id": file_path.name}
+
+
+          # ==============================================================================
+          # MAIN QUEUE ORCHESTRATOR
+          # ==============================================================================
+          def is_due_now(item: Dict[str, Any]) -> bool:
+              sched = item.get("scheduledDate") or item.get("scheduleTime")
+              if not sched:
+                  return True
+              try:
+                  dt = datetime.fromisoformat(str(sched).replace("Z", "+00:00"))
+                  if dt.tzinfo is None:
+                      dt = dt.replace(tzinfo=DHAKA_TZ)
+                  return datetime.now(DHAKA_TZ) >= dt
+              except Exception:
+                  return True
+
+
+          def main() -> None:
+              vpn_res = setup_vpn_from_firebase()
+              if os.getenv("RUN_MODE", "automation").strip().lower() == "vpn_test":
+                  send_telegram(f"🛡️ <b>Stock Content Studio VPN Test</b>\nMode: {vpn_res.get('mode')}\nIP: <code>{vpn_res.get('ip', 'direct')}</code> ({vpn_res.get('country', '')})")
+                  print("[INFO] VPN test completed; exiting without upload.")
+                  return
+              creds = load_creds()
+              queues = [("stockQueue", "pending")]
+              items_to_process: List[Tuple[str, str, Dict[str, Any]]] = []
+
+              for qname, target_status in queues:
+                  data = fb_get(qname) or {}
+                  if not isinstance(data, dict):
+                      continue
+                  for item_id, item in data.items():
+                      if not isinstance(item, dict):
+                          continue
+                      if str(item.get("status", "")).lower() != target_status:
+                          continue
+                      if CONTENT_FILTER and CONTENT_FILTER not in str(item.get("contentType", "")).lower():
+                          continue
+                      if not is_due_now(item):
+                          continue
+                      items_to_process.append((qname, item_id, item))
+
+              if not items_to_process:
+                  print("[INFO] No due pending items found in Firebase queues.")
+                  return
+
+              # Daily cap: process up to MAX_FILES_PER_RUN (default 5) files per run
+              if MAX_FILES_PER_RUN > 0:
+                  items_to_process = items_to_process[:MAX_FILES_PER_RUN]
+              print(f"[INFO] Selected {len(items_to_process)} file(s) for this daily run (limit={MAX_FILES_PER_RUN}).")
+
+              # Lazy-init clients only for needed platforms
+              clients: Dict[str, Any] = {}
+
+              def get_client(site: str) -> Any:
+                  if site in clients:
+                      return clients[site]
+                  if site == "adobe":
+                      c = AdobeStockClient(
+                          creds.get("adobe_email") or os.getenv("ADOBE_EMAIL", ""),
+                          creds.get("adobe_password") or os.getenv("ADOBE_PASSWORD", ""),
+                          creds.get("adobe_gmail_user") or os.getenv("ADOBE_GMAIL_USER", os.getenv("GMAIL_USER", "")),
+                          creds.get("adobe_gmail_pass") or os.getenv("ADOBE_GMAIL_PASS", os.getenv("GMAIL_PASS", "")),
+                      )
+                      if not c.login():
+                          raise RuntimeError("Adobe Stock login failed")
+                      clients[site] = c
+                  elif site == "shutterstock":
+                      c = ShutterstockClient(
+                          creds.get("shutterstock_user") or os.getenv("SHUTTERSTOCK_USER", ""),
+                          creds.get("shutterstock_password") or os.getenv("SHUTTERSTOCK_PASSWORD", ""),
+                      )
+                      if not c.login():
+                          raise RuntimeError("Shutterstock login failed")
+                      clients[site] = c
+                  elif site == "pond5":
+                      c = Pond5Client(
+                          creds.get("pond5_user") or os.getenv("POND5_USER", ""),
+                          creds.get("pond5_password") or os.getenv("POND5_PASSWORD", ""),
+                      )
+                      if not c.login():
+                          raise RuntimeError("Pond5 login failed")
+                      clients[site] = c
+                  elif site == "freepik":
+                      c = FreepikClient(
+                          creds.get("freepik_email") or os.getenv("FREEPIK_EMAIL", ""),
+                          creds.get("freepik_password") or os.getenv("FREEPIK_PASSWORD", ""),
+                      )
+                      if not c.login():
+                          raise RuntimeError("Freepik/Magnific login failed")
+                      clients[site] = c
+                  elif site == "vecteezy":
+                      c = VecteezyClient(
+                          creds.get("vecteezy_email") or os.getenv("VECTEEZY_EMAIL", ""),
+                          creds.get("vecteezy_password") or os.getenv("VECTEEZY_PASSWORD", ""),
+                          creds.get("vecteezy_gmail_user") or os.getenv("VECTEEZY_GMAIL_USER", os.getenv("GMAIL_USER", "")),
+                          creds.get("vecteezy_gmail_pass") or os.getenv("VECTEEZY_GMAIL_PASS", os.getenv("GMAIL_PASS", "")),
+                      )
+                      if not c.login():
+                          raise RuntimeError("Vecteezy login failed")
+                      clients[site] = c
+                  return clients.get(site)
+
+              for qname, item_id, item in items_to_process:
+                  title = item.get("title", "Untitled Asset")
+                  desc = item.get("description", title)
+                  raw_kw = item.get("keywords", [])
+                  keywords = [k.strip() for k in raw_kw.split(",")] if isinstance(raw_kw, str) else list(raw_kw)
+                  targets = filter_safe_targets(item.get("targets", []), item.get("contentType", ""), bool(item.get("isAI", False)))
+                  file_url = item.get("fileUrl") or item.get("r2Key") or ""
+                  filename = item.get("fileName") or Path(file_url.split("?")[0]).name or f"{item_id}.mp4"
+                  is_ai = bool(item.get("isAI", False))
+
+                  print(f"[RUN] Processing {qname}/{item_id}: {filename} -> {targets}")
+                  fb_patch(f"{qname}/{item_id}", {"status": "processing", "startedAt": datetime.now(DHAKA_TZ).isoformat()})
+
+                  site_results: Dict[str, Any] = {}
+                  all_ok = True
+
+                  with tempfile.TemporaryDirectory() as tmpdir:
+                      local_file = Path(tmpdir) / filename
+                      try:
+                          r2_download(file_url, local_file)
+                      except Exception as exc:
+                          fb_patch(f"{qname}/{item_id}", {"status": "failed", "error": f"R2 download failed: {exc}"})
+                          send_telegram(f"❌ <b>R2 Download Failed</b>\nFile: {filename}\nError: {exc}")
+                          continue
+
+                      for site in targets:
+                          if site not in ("adobe", "shutterstock", "pond5", "freepik", "vecteezy"):
+                              continue
+                          try:
+                              client = get_client(site)
+                              if site == "adobe":
+                                  res = client.upload_and_submit(local_file, title, keywords, category=str(item.get("adobeCategory", "10432")), is_ai=is_ai)
+                              elif site == "shutterstock":
+                                  res = client.upload_and_submit(local_file, title, keywords, categories=item.get("shutterstockCategories", ["4"]))
+                              elif site == "pond5":
+                                  res = client.upload_and_submit(
+                                      local_file,
+                                      title,
+                                      desc,
+                                      keywords,
+                                      includes_audio="yes" if item.get("includesAudio") else "no",
+                                      seamless_looping="yes" if item.get("seamlessLoop") else "no",
+                                  )
+                              elif site == "freepik":
+                                  res = client.upload_and_submit(local_file, title, keywords, content_type=str(item.get("contentType", "VECTOR")))
+                              elif site == "vecteezy":
+                                  res = client.upload_and_submit(local_file, title, keywords)
+                              site_results[site] = res
+                              print(f"  [OK] {site}: {res}")
+                          except Exception as exc:
+                              all_ok = False
+                              site_results[site] = {"status": "failed", "error": str(exc)}
+                              print(f"  [ERR] {site}: {exc}")
+
+                  final_status = "submitted" if all_ok else "partial_failed"
+                  fb_patch(f"{qname}/{item_id}", {
+                      "status": final_status,
+                      "siteResults": site_results,
+                      "completedAt": datetime.now(DHAKA_TZ).isoformat(),
+                  })
+
+                  # Fail-safe R2 cleanup ONLY if all target sites succeeded
+                  if all_ok and item.get("r2Key"):
+                      r2_delete(item["r2Key"])
+
+                  summary_lines = [f"• <b>{s.title()}</b>: {v.get('status')} ({v.get('id', v.get('error', ''))})" for s, v in site_results.items()]
+                  icon = "✅" if all_ok else "⚠️"
+                  send_telegram(f"{icon} <b>Stock Content Studio Auto-Submit</b>\nFile: <code>{filename}</code>\n" + "\n".join(summary_lines))
+                  time.sleep(15)
+
+
+          if __name__ == "__main__":
+              main()
+          STOCK_PY_EOF
+          python3 stock_uploader.py
