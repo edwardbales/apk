@@ -479,7 +479,7 @@ jobs:
           }
           async function stockSiteCheck() {
             try {
-              const r = await fetchTimeout("https://contributor.stock.adobe.com/", { method: "GET", redirect: "follow", headers: { "User-Agent": "Mozilla/5.0" } }, 25000);
+              const r = await fetchTimeout("https://contributor.stock.adobe.com/", { method: "GET", redirect: "follow", headers: { "User-Agent": "Mozilla/5.0" } }, 10000);
               return { ok: r.status < 500, status: r.status };
             } catch (e) { return { ok: false, status: 0, error: e.message }; }
           }
@@ -690,11 +690,12 @@ jobs:
               writeState({ type: "wireguard", exe, conf });
               log("🚀 WireGuard tunnel service installed, waiting for handshake...");
               const wg = path.join(WG_DIR, "wg.exe");
-              const deadline = Date.now() + 45 * 1000;
+              await sleep(2500);
+              const deadline = Date.now() + 30 * 1000;
               while (Date.now() < deadline) {
-                await sleep(2000);
-                const s = run(wg, ["show", WG_TUNNEL]).out || "";
+                const s = run(wg, ["show", WG_TUNNEL], { timeout: 4000 }).out || "";
                 if (/latest handshake/i.test(s)) { log("✅ WireGuard handshake completed"); return; }
+                await sleep(1000);
               }
               const svc = ps(`(Get-Service -Name 'WireGuardTunnel$${WG_TUNNEL}' -ErrorAction SilentlyContinue).Status`).out.trim();
               const evt = ps(`& "${exe}" /dumplog | Select-Object -Last 20`).out.trim().slice(-1200);
@@ -776,7 +777,7 @@ jobs:
             }
 
             // ---- verify: public IP must change, internet + stock site reachable ----
-            await sleep(3000);
+            await sleep(1200);
             let ipAfter = null, ipErr = "";
             for (let i = 0; i < 3 && !ipAfter; i++) { try { ipAfter = await publicIp(); } catch (e) { ipErr = e.message; await sleep(4000); } }
             const siteChk = ipAfter ? await stockSiteCheck() : { ok: false, status: 0 };
@@ -1817,6 +1818,7 @@ jobs:
               def login(self) -> bool:
                   if not self.email or not self.password:
                       raise RuntimeError("FREEPIK_EMAIL or FREEPIK_PASSWORD secret is empty")
+                  site_key = "6Ldd2BkuAAAAAGbqFmFzKRwRDKTkROL7UluHkcGS"
                   is_headless = os.getenv("HEADLESS", "false").strip().lower() == "true"
                   with sync_playwright() as p:
                       browser = p.chromium.launch(
@@ -1836,60 +1838,76 @@ jobs:
                       ctx.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined});")
                       page = ctx.new_page()
                       try:
-                          page.goto("https://contributor.magnific.com/login", wait_until="domcontentloaded", timeout=60000)
-                          page.wait_for_timeout(3500)
-                          # Dismiss cookie banner if present
-                          for csel in ("#onetrust-accept-btn-handler", "button:has-text('Accept all')", "button:has-text('Accept')", "button:has-text('Agree')"):
-                              try:
-                                  loc = page.locator(csel).first
-                                  if loc.is_visible(timeout=1500):
-                                      loc.click(timeout=3000)
-                                      page.wait_for_timeout(1000)
-                                      break
-                              except Exception:
-                                  pass
-                          # Click "Continue with email" / "Log in with email" if Freepik/Magnific shows social login chooser first
-                          email_sel = "input[type='email'], input[name='email'], input[name='username'], input[autocomplete='email']"
-                          if not page.locator(email_sel).first.is_visible(timeout=4000):
-                              for btn_sel in (
-                                  "button:has-text('Continue with email')",
-                                  "button:has-text('Log in with email')",
-                                  "button:has-text('Sign in with email')",
-                                  "a:has-text('Continue with email')",
-                                  "button:has-text('Email')",
-                              ):
-                                  try:
-                                      b = page.locator(btn_sel).first
-                                      if b.is_visible(timeout=2000):
-                                          b.click(timeout=5000)
-                                          page.wait_for_timeout(2000)
-                                          break
-                                  except Exception:
-                                      pass
-                          page.wait_for_selector(email_sel, timeout=45000)
-                          page.locator(email_sel).first.fill(self.email)
-                          # Handle 2-step login (email -> Continue -> password) as well as 1-step login
-                          pw_sel = "input[type='password'], input[name='password']"
-                          if not page.locator(pw_sel).first.is_visible(timeout=2500):
-                              for next_sel in ("button[type='submit']", "button:has-text('Continue')", "button:has-text('Next')"):
-                                  try:
-                                      nb = page.locator(next_sel).first
-                                      if nb.is_visible(timeout=2000):
-                                          nb.click(timeout=5000)
-                                          break
-                                  except Exception:
-                                      pass
-                              page.wait_for_selector(pw_sel, timeout=30000)
-                          page.locator(pw_sel).first.fill(self.password)
-                          page.locator("button[type='submit'], button:has-text('Log in'), button:has-text('Sign in')").first.click(timeout=10000)
-                          page.wait_for_url("**/contributor.magnific.com/**", timeout=60000)
+                          # HAR-verified login origin: www.magnific.com loads reCAPTCHA v3 & calls id.magnific.com/api/v2/login
+                          page.goto("https://www.magnific.com/log-in?client_id=magnific_contributor&lang=en", wait_until="domcontentloaded", timeout=60000)
+                          page.wait_for_timeout(4000)
+
+                          # Wait up to 15s for grecaptcha to load (inject script if blocked/delayed)
+                          recap_token = page.evaluate("""async (siteKey) => {
+                              const waitForG = async (ms) => {
+                                  const end = Date.now() + ms;
+                                  while (Date.now() < end) {
+                                      if (window.grecaptcha && (window.grecaptcha.execute || (window.grecaptcha.enterprise && window.grecaptcha.enterprise.execute))) return true;
+                                      await new Promise(r => setTimeout(r, 300));
+                                  }
+                                  return false;
+                              };
+                              if (!(await waitForG(8000))) {
+                                  const s = document.createElement('script');
+                                  s.src = 'https://www.google.com/recaptcha/api.js?render=' + siteKey;
+                                  document.head.appendChild(s);
+                                  await waitForG(8000);
+                              }
+                              const g = window.grecaptcha && (window.grecaptcha.enterprise || window.grecaptcha);
+                              if (!g || !g.execute) return "";
+                              return await new Promise((resolve) => {
+                                  try {
+                                      g.ready(() => g.execute(siteKey, { action: 'login' }).then(resolve).catch(() => resolve("")));
+                                  } catch (e) { resolve(""); }
+                              });
+                          }""", site_key)
+
+                          # Direct HAR-verified POST https://id.magnific.com/api/v2/login?client_id=magnific_contributor
+                          api_res = page.evaluate("""async (payload) => {
+                              const r = await fetch('https://id.magnific.com/api/v2/login?client_id=magnific_contributor', {
+                                  method: 'POST',
+                                  headers: { 'content-type': 'application/json', 'accept': '*/*' },
+                                  credentials: 'include',
+                                  body: JSON.stringify(payload)
+                              });
+                              const text = await r.text();
+                              let json = null;
+                              try { json = JSON.parse(text); } catch (_) {}
+                              return { status: r.status, json, text: text.slice(0, 400) };
+                          }""", {
+                              "email": self.email,
+                              "password": self.password,
+                              "keepSigned": True,
+                              "recaptchaToken": recap_token or "",
+                              "recaptchaSiteKey": site_key,
+                              "lang": "en-US",
+                              "rememberedUser": 1,
+                          })
+
+                          rj = api_res.get("json") or {}
+                          rdata = rj.get("data") if isinstance(rj, dict) else None
+                          redirect_url = (rdata or {}).get("redirectUrl") if isinstance(rdata, dict) else None
+                          if not redirect_url:
+                              raise RuntimeError(f"Magnific API login HTTP {api_res.get('status')}: {api_res.get('text')}")
+
+                          if (rdata or {}).get("userId"):
+                              self.user_id = str(rdata["userId"])
+
+                          # Follow OAuth redirect to contributor.magnific.com to establish session cookies
+                          page.goto(redirect_url, wait_until="domcontentloaded", timeout=60000)
+                          page.wait_for_timeout(3000)
                           for c in ctx.cookies():
                               self.session.cookies.set(c["name"], c["value"], domain=c["domain"], path=c["path"])
                       except Exception as login_exc:
                           shot = Path("freepik-login-error.png")
                           try:
                               page.screenshot(path=str(shot), full_page=True)
-                              send_telegram_media(shot, f"⚠️ <b>Freepik Login Debug</b>\nURL: <code>{page.url}</code>\nError: <code>{html.escape(str(login_exc)[:220])}</code>")
+                              send_telegram_media(shot, f"⚠️ <b>Freepik Login Debug</b>\nURL: <code>{page.url}</code>\nError: <code>{html.escape(str(login_exc)[:260])}</code>")
                           except Exception:
                               pass
                           browser.close()
@@ -1938,16 +1956,11 @@ jobs:
                       put_r = requests.put(
                           session_url,
                           data=f,
-                          headers={"Content-Type": mime, "x-goog-resumable": "start"},
+                          headers={"Content-Type": mime},
                           timeout=300,
                       )
-                      if put_r.status_code in (200, 201) and put_r.headers.get("Location"):
-                          # Resumable upload handshake -> PUT actual bytes to Location
-                          loc = put_r.headers["Location"]
-                          f.seek(0)
-                          put_r = requests.put(loc, data=f, headers={"Content-Type": mime}, timeout=300)
                       if put_r.status_code not in (200, 201, 204):
-                          raise RuntimeError(f"Freepik GCS PUT failed: HTTP {put_r.status_code}")
+                          raise RuntimeError(f"Freepik GCS PUT failed: HTTP {put_r.status_code} {put_r.text[:200]}")
 
               def upload_and_submit(self, file_path: Path, title: str, keywords: List[str], content_type: str = "VECTOR") -> Dict[str, Any]:
                   mime, _ = detect_mime_and_type(file_path.name)
@@ -3300,6 +3313,7 @@ jobs:
               def login(self) -> bool:
                   if not self.email or not self.password:
                       raise RuntimeError("FREEPIK_EMAIL or FREEPIK_PASSWORD secret is empty")
+                  site_key = "6Ldd2BkuAAAAAGbqFmFzKRwRDKTkROL7UluHkcGS"
                   is_headless = os.getenv("HEADLESS", "false").strip().lower() == "true"
                   with sync_playwright() as p:
                       browser = p.chromium.launch(
@@ -3319,60 +3333,76 @@ jobs:
                       ctx.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined});")
                       page = ctx.new_page()
                       try:
-                          page.goto("https://contributor.magnific.com/login", wait_until="domcontentloaded", timeout=60000)
-                          page.wait_for_timeout(3500)
-                          # Dismiss cookie banner if present
-                          for csel in ("#onetrust-accept-btn-handler", "button:has-text('Accept all')", "button:has-text('Accept')", "button:has-text('Agree')"):
-                              try:
-                                  loc = page.locator(csel).first
-                                  if loc.is_visible(timeout=1500):
-                                      loc.click(timeout=3000)
-                                      page.wait_for_timeout(1000)
-                                      break
-                              except Exception:
-                                  pass
-                          # Click "Continue with email" / "Log in with email" if Freepik/Magnific shows social login chooser first
-                          email_sel = "input[type='email'], input[name='email'], input[name='username'], input[autocomplete='email']"
-                          if not page.locator(email_sel).first.is_visible(timeout=4000):
-                              for btn_sel in (
-                                  "button:has-text('Continue with email')",
-                                  "button:has-text('Log in with email')",
-                                  "button:has-text('Sign in with email')",
-                                  "a:has-text('Continue with email')",
-                                  "button:has-text('Email')",
-                              ):
-                                  try:
-                                      b = page.locator(btn_sel).first
-                                      if b.is_visible(timeout=2000):
-                                          b.click(timeout=5000)
-                                          page.wait_for_timeout(2000)
-                                          break
-                                  except Exception:
-                                      pass
-                          page.wait_for_selector(email_sel, timeout=45000)
-                          page.locator(email_sel).first.fill(self.email)
-                          # Handle 2-step login (email -> Continue -> password) as well as 1-step login
-                          pw_sel = "input[type='password'], input[name='password']"
-                          if not page.locator(pw_sel).first.is_visible(timeout=2500):
-                              for next_sel in ("button[type='submit']", "button:has-text('Continue')", "button:has-text('Next')"):
-                                  try:
-                                      nb = page.locator(next_sel).first
-                                      if nb.is_visible(timeout=2000):
-                                          nb.click(timeout=5000)
-                                          break
-                                  except Exception:
-                                      pass
-                              page.wait_for_selector(pw_sel, timeout=30000)
-                          page.locator(pw_sel).first.fill(self.password)
-                          page.locator("button[type='submit'], button:has-text('Log in'), button:has-text('Sign in')").first.click(timeout=10000)
-                          page.wait_for_url("**/contributor.magnific.com/**", timeout=60000)
+                          # HAR-verified login origin: www.magnific.com loads reCAPTCHA v3 & calls id.magnific.com/api/v2/login
+                          page.goto("https://www.magnific.com/log-in?client_id=magnific_contributor&lang=en", wait_until="domcontentloaded", timeout=60000)
+                          page.wait_for_timeout(4000)
+
+                          # Wait up to 15s for grecaptcha to load (inject script if blocked/delayed)
+                          recap_token = page.evaluate("""async (siteKey) => {
+                              const waitForG = async (ms) => {
+                                  const end = Date.now() + ms;
+                                  while (Date.now() < end) {
+                                      if (window.grecaptcha && (window.grecaptcha.execute || (window.grecaptcha.enterprise && window.grecaptcha.enterprise.execute))) return true;
+                                      await new Promise(r => setTimeout(r, 300));
+                                  }
+                                  return false;
+                              };
+                              if (!(await waitForG(8000))) {
+                                  const s = document.createElement('script');
+                                  s.src = 'https://www.google.com/recaptcha/api.js?render=' + siteKey;
+                                  document.head.appendChild(s);
+                                  await waitForG(8000);
+                              }
+                              const g = window.grecaptcha && (window.grecaptcha.enterprise || window.grecaptcha);
+                              if (!g || !g.execute) return "";
+                              return await new Promise((resolve) => {
+                                  try {
+                                      g.ready(() => g.execute(siteKey, { action: 'login' }).then(resolve).catch(() => resolve("")));
+                                  } catch (e) { resolve(""); }
+                              });
+                          }""", site_key)
+
+                          # Direct HAR-verified POST https://id.magnific.com/api/v2/login?client_id=magnific_contributor
+                          api_res = page.evaluate("""async (payload) => {
+                              const r = await fetch('https://id.magnific.com/api/v2/login?client_id=magnific_contributor', {
+                                  method: 'POST',
+                                  headers: { 'content-type': 'application/json', 'accept': '*/*' },
+                                  credentials: 'include',
+                                  body: JSON.stringify(payload)
+                              });
+                              const text = await r.text();
+                              let json = null;
+                              try { json = JSON.parse(text); } catch (_) {}
+                              return { status: r.status, json, text: text.slice(0, 400) };
+                          }""", {
+                              "email": self.email,
+                              "password": self.password,
+                              "keepSigned": True,
+                              "recaptchaToken": recap_token or "",
+                              "recaptchaSiteKey": site_key,
+                              "lang": "en-US",
+                              "rememberedUser": 1,
+                          })
+
+                          rj = api_res.get("json") or {}
+                          rdata = rj.get("data") if isinstance(rj, dict) else None
+                          redirect_url = (rdata or {}).get("redirectUrl") if isinstance(rdata, dict) else None
+                          if not redirect_url:
+                              raise RuntimeError(f"Magnific API login HTTP {api_res.get('status')}: {api_res.get('text')}")
+
+                          if (rdata or {}).get("userId"):
+                              self.user_id = str(rdata["userId"])
+
+                          # Follow OAuth redirect to contributor.magnific.com to establish session cookies
+                          page.goto(redirect_url, wait_until="domcontentloaded", timeout=60000)
+                          page.wait_for_timeout(3000)
                           for c in ctx.cookies():
                               self.session.cookies.set(c["name"], c["value"], domain=c["domain"], path=c["path"])
                       except Exception as login_exc:
                           shot = Path("freepik-login-error.png")
                           try:
                               page.screenshot(path=str(shot), full_page=True)
-                              send_telegram_media(shot, f"⚠️ <b>Freepik Login Debug</b>\nURL: <code>{page.url}</code>\nError: <code>{html.escape(str(login_exc)[:220])}</code>")
+                              send_telegram_media(shot, f"⚠️ <b>Freepik Login Debug</b>\nURL: <code>{page.url}</code>\nError: <code>{html.escape(str(login_exc)[:260])}</code>")
                           except Exception:
                               pass
                           browser.close()
@@ -3421,16 +3451,11 @@ jobs:
                       put_r = requests.put(
                           session_url,
                           data=f,
-                          headers={"Content-Type": mime, "x-goog-resumable": "start"},
+                          headers={"Content-Type": mime},
                           timeout=300,
                       )
-                      if put_r.status_code in (200, 201) and put_r.headers.get("Location"):
-                          # Resumable upload handshake -> PUT actual bytes to Location
-                          loc = put_r.headers["Location"]
-                          f.seek(0)
-                          put_r = requests.put(loc, data=f, headers={"Content-Type": mime}, timeout=300)
                       if put_r.status_code not in (200, 201, 204):
-                          raise RuntimeError(f"Freepik GCS PUT failed: HTTP {put_r.status_code}")
+                          raise RuntimeError(f"Freepik GCS PUT failed: HTTP {put_r.status_code} {put_r.text[:200]}")
 
               def upload_and_submit(self, file_path: Path, title: str, keywords: List[str], content_type: str = "VECTOR") -> Dict[str, Any]:
                   mime, _ = detect_mime_and_type(file_path.name)
