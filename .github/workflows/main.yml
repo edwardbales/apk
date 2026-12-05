@@ -588,6 +588,16 @@ jobs:
             if (!/^\s*\[Interface\]/mi.test(cfg) || !/^\s*\[Peer\]/mi.test(cfg)) throw new Error("WireGuard config needs both [Interface] and [Peer] sections");
             if (!/^\s*PrivateKey\s*=/mi.test(cfg)) throw new Error("WireGuard config is missing PrivateKey");
             if (!/^\s*Endpoint\s*=/mi.test(cfg)) throw new Error("WireGuard config is missing Endpoint");
+            for (const line of cfg.split("\n")) {
+              const m = line.match(/^\s*(PrivateKey|PublicKey|PresharedKey)\s*=\s*(.+)$/i);
+              if (!m) continue;
+              const keyName = m[1], keyVal = m[2].trim();
+              const okB64 = /^[A-Za-z0-9+/]{42,43}=$/.test(keyVal) && keyVal.length === 44;
+              log(`   · ${keyName}: len=${keyVal.length} (${okB64 ? "valid Base64 key" : "INVALID FORMAT!"})`);
+              if (!okB64) {
+                throw new Error(`WireGuard ${keyName} is invalid (length=${keyVal.length}, expected 44-char Base64 key). Your .conf file has a masked/corrupted key — download a fresh .conf from your VPN provider and re-save it in the panel.`);
+              }
+            }
             const notes = [];
             if (!/^\s*DNS\s*=/mi.test(cfg)) { cfg = cfg.replace(/^\s*\[Interface\]\s*$/mi, "[Interface]\nDNS = 1.1.1.1, 8.8.8.8"); notes.push("DNS 1.1.1.1 added"); }
             if (!/AllowedIPs\s*=.*0\.0\.0\.0\/0/i.test(cfg)) notes.push("AllowedIPs does not cover 0.0.0.0/0 - only part of the traffic will use the tunnel");
@@ -687,7 +697,7 @@ jobs:
                 if (/latest handshake/i.test(s)) { log("✅ WireGuard handshake completed"); return; }
               }
               const svc = ps(`(Get-Service -Name 'WireGuardTunnel$${WG_TUNNEL}' -ErrorAction SilentlyContinue).Status`).out.trim();
-              const evt = ps(`Get-WinEvent -FilterHashtable @{LogName='Application'; ProviderName='WireGuard'} -MaxEvents 12 -ErrorAction SilentlyContinue | ForEach-Object { $_.Message }`).out.trim().slice(-1200);
+              const evt = ps(`& "${exe}" /dumplog | Select-Object -Last 20`).out.trim().slice(-1200);
               throw new Error(`WireGuard: no handshake within 45 s (service ${svc || "unknown"}) - wrong keys, endpoint blocked, or UDP port unreachable.\n${evt}`);
             }
             sh(`sudo wg-quick down ${conf} 2>/dev/null; true`);
