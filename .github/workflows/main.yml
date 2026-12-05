@@ -1,19 +1,23 @@
 name: Stock Content Studio Automation
-run-name: "Stock Content Studio · ${{ inputs.run_mode == 'vpn_test' && '🔐 VPN Test' || (inputs.content_filter || 'daily-5') }}"
+run-name: ${{ inputs.run_mode == 'vpn_test' && format('🔐 VPN test ({0})', inputs.vpn_profile) || 'Stock Content Studio' }} · ${{ inputs.os || 'windows-2025' }}
 
 on:
   workflow_dispatch:
     inputs:
       run_mode:
-        description: "automation or vpn_test"
+        description: "⚙️ Run mode - 'vpn_test' only checks the VPN profile and skips the automation"
         required: false
         default: "automation"
+        type: choice
+        options:
+          - automation
+          - vpn_test
       vpn_profile:
-        description: "Optional VPN profile ID override"
+        description: "🔐 VPN profile id to test (blank = active profile from Firebase dashboardSettings/vpn)"
         required: false
         default: ""
       proxy_server:
-        description: "HTTP proxy host:port (blank = Firebase dashboardSettings/vpn/proxy)"
+        description: "HTTP proxy host:port (leave blank to run without proxy)"
         required: false
         default: ""
       proxy_user:
@@ -29,17 +33,43 @@ on:
         required: false
         default: ""
       content_filter:
-        description: "Optional contentType filter (PHOTO, VECTOR, VIDEO, MOTION, AUDIO)"
+        description: "Optional contentType filter (PHOTO, VECTOR, PSD, VIDEO, MOTION, AUDIO)"
         required: false
         default: ""
       max_files:
         description: "Max files per daily run (default 5)"
         required: false
         default: "5"
+      headless:
+        description: "Run headless? true/false"
+        required: false
+        default: "true"
       force_run:
         description: "Skip random human delay? true/false"
         required: false
         default: "false"
+      os:
+        description: "🖥️ Runner OS"
+        required: false
+        default: "windows-2025"
+        type: choice
+        options:
+          - windows-2025
+          - windows-2022
+          - windows-latest
+      ua_group:
+        description: "🌐 Browser / User-Agent type"
+        required: false
+        default: "random"
+        type: choice
+        options:
+          - random
+          - chrome_windows
+          - edge_windows
+          - firefox
+          - chrome_macos
+          - safari_macos
+          - android_mobile
   repository_dispatch:
     types: [stock-upload, stock-automation]
   schedule:
@@ -51,48 +81,761 @@ concurrency:
 
 jobs:
   run-stock-automation:
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.os || 'windows-2025' }}
     timeout-minutes: 90
 
     steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: ⏱️ Random minute-level delay (human-like timing)
-        if: ${{ github.event.inputs.force_run != 'true' && github.event.inputs.run_mode != 'vpn_test' }}
+      - name: Random minute-level delay (human-like timing)
+        if: ${{ github.event.inputs.run_mode != 'vpn_test' && github.event.inputs.force_run != 'true' }}
         shell: bash
         run: |
-          DELAY=$(( RANDOM % 180 + 15 ))
-          echo "Human-like delay: sleeping $DELAY seconds..."
-          sleep "$DELAY"
+          DELAY=$((RANDOM % 180 + 15))
+          echo "Sleeping extra ${DELAY}s for human-like random timing..."
+          sleep $DELAY
 
-      - name: Setup Python 3.11
-        uses: actions/setup-python@v5
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
-      - name: Install Playwright, FFmpeg, Ghostscript & VPN Tools
-        shell: bash
+      - name: Install Python & Playwright
+        if: ${{ github.event.inputs.run_mode != 'vpn_test' }}
+        shell: pwsh
         run: |
-          sudo apt-get update && sudo apt-get install -y ffmpeg ghostscript openvpn wireguard-tools iproute2
-          pip install --upgrade pip
+          python -m pip install --upgrade pip
           pip install requests boto3 playwright pillow paramiko
           playwright install chromium
 
-      - name: 🎲 Randomize Machine Identity
-        shell: bash
+      - name: 🎬 Install ffmpeg (Telegram videos as MP4)
+        if: ${{ github.event.inputs.run_mode != 'vpn_test' }}
+        shell: pwsh
+        continue-on-error: true
         run: |
-          RAND_HOST="workstation-$(head /dev/urandom | tr -dc a-z0-9 | head -c 6)"
-          sudo hostnamectl set-hostname "$RAND_HOST" 2>/dev/null || true
-          echo "MACHINE_ID=$RAND_HOST" >> "$GITHUB_ENV"
-          echo "Randomized identity: $RAND_HOST"
+          $ErrorActionPreference = "Stop"
+          $existing = Get-Command ffmpeg -ErrorAction SilentlyContinue
+          if ($existing) {
+            Write-Host "ffmpeg already on PATH: $($existing.Source)"
+            "FFMPEG_PATH=$($existing.Source)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            & $existing.Source -version | Select-Object -First 1
+            exit 0
+          }
+          if ($IsWindows) {
+            $dir = Join-Path $env:RUNNER_TEMP "ffmpeg"
+            New-Item -ItemType Directory -Force -Path $dir | Out-Null
+            $bin = $null
+            try {
+              $zip = Join-Path $dir "ffmpeg.zip"
+              Invoke-WebRequest -Uri "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip" -OutFile $zip -UseBasicParsing
+              Expand-Archive -Path $zip -DestinationPath $dir -Force
+              $exe = Get-ChildItem -Path $dir -Recurse -Filter ffmpeg.exe | Select-Object -First 1
+              if (-not $exe) { throw "ffmpeg.exe missing in archive" }
+              $bin = $exe.DirectoryName
+              Write-Host "ffmpeg static build downloaded -> $bin"
+            } catch {
+              Write-Host "Static download failed ($($_.Exception.Message)) - falling back to chocolatey"
+              choco install ffmpeg -y --no-progress | Out-Null
+              $bin = "C:\ProgramData\chocolatey\bin"
+            }
+            $ff = Join-Path $bin "ffmpeg.exe"
+            $bin | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+            "FFMPEG_PATH=$ff" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            & $ff -version | Select-Object -First 1
+          } else {
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq ffmpeg
+            $ff = (Get-Command ffmpeg).Source
+            "FFMPEG_PATH=$ff" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            & $ff -version | Select-Object -First 1
+          }
 
-      - name: 📋 Collect Device Info
-        shell: bash
+      - name: 🎲 Randomize Machine Identity
+        if: ${{ github.event.inputs.run_mode != 'vpn_test' }}
+        shell: pwsh
         run: |
-          echo "Host: $(hostname) | Kernel: $(uname -r) | CPU: $(nproc) cores | Time: $(date -u)"
+          Write-Host "============================================================"
+          Write-Host "  🎲  RANDOMIZING MACHINE IDENTITY"
+          Write-Host "============================================================"
+
+          # ── 1. Randomize Machine GUID (Windows Registry) ──────────────
+          Write-Host ""
+          Write-Host "── Machine GUID ─────────────────────────────────────────────"
+          try {
+            $oldGuid = (Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Cryptography' -Name MachineGuid).MachineGuid
+            Write-Host "Old GUID : $oldGuid"
+            $newGuid = [System.Guid]::NewGuid().ToString()
+            Set-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Cryptography' -Name 'MachineGuid' -Value $newGuid
+            $verify = (Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Cryptography' -Name MachineGuid).MachineGuid
+            Write-Host "New GUID : $verify"
+            Write-Host "✅ Machine GUID randomized successfully"
+          } catch {
+            Write-Host "⚠️ Machine GUID change failed: $($_.Exception.Message)"
+          }
+
+          # ── 2. Randomize MachineId in SQM (telemetry GUID) ───────────
+          Write-Host ""
+          Write-Host "── SQM / Telemetry GUID ─────────────────────────────────────"
+          try {
+            $sqmPath = 'HKLM:\SOFTWARE\Microsoft\SQMClient'
+            if (Test-Path $sqmPath) {
+              $newSqm = [System.Guid]::NewGuid().ToString().ToUpper()
+              $newSqm = "{$newSqm}"
+              Set-ItemProperty -Path $sqmPath -Name 'MachineId' -Value $newSqm -ErrorAction SilentlyContinue
+              Write-Host "✅ SQM MachineId set to: $newSqm"
+            } else {
+              Write-Host "ℹ️ SQM registry key not present — skipping"
+            }
+          } catch {
+            Write-Host "⚠️ SQM GUID change failed: $($_.Exception.Message)"
+          }
+
+          # ── 3. Randomize MAC addresses on physical adapters ───────────
+          Write-Host ""
+          Write-Host "── MAC Address Randomization ────────────────────────────────"
+          # NOTE: We write to registry only — NO Disable/Enable adapter.
+          # Disabling the adapter would cut the runner's own GitHub connection (hangs).
+          # The registry value persists and takes effect on next adapter cycle.
+          # Websites cannot read MAC addresses via JavaScript so this is sufficient.
+          $regBase = "HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4D36E972-E325-11CE-BFC1-08002BE10318}"
+          $adapters = Get-NetAdapter -Physical -ErrorAction SilentlyContinue |
+                      Where-Object { $_.Status -ne "Not Present" }
+
+          if ($adapters) {
+            foreach ($adapter in $adapters) {
+              try {
+                # Generate locally-administered unicast MAC
+                $bytes = 1..6 | ForEach-Object { Get-Random -Minimum 0 -Maximum 255 }
+                $bytes[0] = ($bytes[0] -band 0xFE) -bor 0x02  # unicast + locally administered
+                $macReg     = ($bytes | ForEach-Object { '{0:X2}' -f $_ }) -join ''
+                $macDisplay = ($bytes | ForEach-Object { '{0:X2}' -f $_ }) -join '-'
+
+                # Find registry subkey for this adapter by matching InterfaceGuid
+                $keys = Get-ChildItem $regBase -ErrorAction SilentlyContinue
+                $found = $false
+                foreach ($key in $keys) {
+                  $props = Get-ItemProperty $key.PSPath -ErrorAction SilentlyContinue
+                  if ($props.NetCfgInstanceId -and $props.NetCfgInstanceId -eq $adapter.InterfaceGuid) {
+                    # Write registry only — no disable/enable to avoid hanging
+                    Set-ItemProperty -Path $key.PSPath -Name 'NetworkAddress' -Value $macReg -ErrorAction Stop
+                    Write-Host "✅ $($adapter.Name): MAC registry → $macDisplay (active on next cycle)"
+                    $found = $true
+                    break
+                  }
+                }
+                if (-not $found) {
+                  # Fallback: try writing via netsh (no disconnect risk)
+                  Write-Host "ℹ️ Registry key not found for $($adapter.Name) — trying netsh"
+                  $netshMac = $macDisplay.Replace('-', '')
+                  netsh interface set interface "$($adapter.Name)" newmac="$netshMac" 2>$null
+                  Write-Host "✅ $($adapter.Name): netsh MAC set → $macDisplay"
+                }
+              } catch {
+                Write-Host "⚠️ MAC update skipped for $($adapter.Name): $($_.Exception.Message)"
+              }
+            }
+          } else {
+            Write-Host "ℹ️ No physical adapters found — skipping"
+          }
+
+
+          Write-Host ""
+          Write-Host "============================================================"
+          Write-Host "  ✅  Machine Identity Randomization Complete"
+          Write-Host "============================================================"
+
+      - name: Collect Device Info
+        if: ${{ github.event.inputs.run_mode != 'vpn_test' }}
+        shell: pwsh
+        run: |
+          Write-Host "============================================================"
+          Write-Host "  🖥️  GITHUB ACTIONS RUNNER — DEVICE INFORMATION REPORT"
+          Write-Host "============================================================"
+
+          # ── OS & Runner ──────────────────────────────────────────────
+          Write-Host ""
+          Write-Host "── OS & Runner ──────────────────────────────────────────────"
+          $os = Get-CimInstance Win32_OperatingSystem
+          Write-Host "OS Name        : $($os.Caption)"
+          Write-Host "OS Version     : $($os.Version)"
+          Write-Host "Build Number   : $($os.BuildNumber)"
+          Write-Host "Architecture   : $($os.OSArchitecture)"
+          Write-Host "System Drive   : $($os.SystemDrive)"
+          Write-Host "Install Date   : $($os.InstallDate)"
+          Write-Host "Last Boot      : $($os.LastBootUpTime)"
+          Write-Host "Runner Image   : $env:ImageOS / $env:ImageVersion"
+          Write-Host "GitHub Runner  : $env:RUNNER_NAME ($env:RUNNER_OS)"
+          Write-Host "Runner Arch    : $env:RUNNER_ARCH"
+          Write-Host "Runner Temp    : $env:RUNNER_TEMP"
+          Write-Host "Runner Tool    : $env:RUNNER_TOOL_CACHE"
+          Write-Host "GitHub Region  : $env:GITHUB_SERVER_URL"
+          Write-Host "Workflow       : $env:GITHUB_WORKFLOW"
+          Write-Host "Run ID         : $env:GITHUB_RUN_ID"
+          Write-Host "Run Number     : $env:GITHUB_RUN_NUMBER"
+          Write-Host "Job            : $env:GITHUB_JOB"
+          Write-Host "Actor          : $env:GITHUB_ACTOR"
+
+          # ── Machine / Computer Identity ───────────────────────────────
+          Write-Host ""
+          Write-Host "── Machine Identity ─────────────────────────────────────────"
+          $cs = Get-CimInstance Win32_ComputerSystem
+          Write-Host "Computer Name  : $($cs.Name)"
+          Write-Host "Domain / WG    : $($cs.Domain)"
+          Write-Host "Manufacturer   : $($cs.Manufacturer)"
+          Write-Host "Model          : $($cs.Model)"
+          Write-Host "System Type    : $($cs.SystemType)"
+          Write-Host "Total RAM (GB) : $([math]::Round($cs.TotalPhysicalMemory / 1GB, 2))"
+
+          # Machine GUID / Machine ID (Windows Registry)
+          try {
+            $machineGuid = (Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Cryptography' -Name MachineGuid -ErrorAction Stop).MachineGuid
+            Write-Host "Machine GUID   : $machineGuid"
+          } catch {
+            Write-Host "Machine GUID   : (unavailable)"
+          }
+
+          # BIOS / Motherboard Serial
+          $bios = Get-CimInstance Win32_BIOS
+          Write-Host "BIOS Vendor    : $($bios.Manufacturer)"
+          Write-Host "BIOS Version   : $($bios.SMBIOSBIOSVersion)"
+          Write-Host "BIOS Serial    : $($bios.SerialNumber)"
+          Write-Host "BIOS Release   : $($bios.ReleaseDate)"
+
+          $board = Get-CimInstance Win32_BaseBoard
+          Write-Host "Motherboard    : $($board.Manufacturer) — $($board.Product)"
+          Write-Host "Board Serial   : $($board.SerialNumber)"
+
+          # ── CPU ───────────────────────────────────────────────────────
+          Write-Host ""
+          Write-Host "── CPU ──────────────────────────────────────────────────────"
+          $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
+          Write-Host "CPU Name       : $($cpu.Name)"
+          Write-Host "CPU Cores      : $($cpu.NumberOfCores)"
+          Write-Host "Logical CPUs   : $($cpu.NumberOfLogicalProcessors)"
+          Write-Host "Max Clock(MHz) : $($cpu.MaxClockSpeed)"
+          Write-Host "CPU ID         : $($cpu.ProcessorId)"
+          Write-Host "CPU Socket     : $($cpu.SocketDesignation)"
+          Write-Host "CPU Arch       : $($cpu.Architecture)"
+
+          # ── RAM Slots ─────────────────────────────────────────────────
+          Write-Host ""
+          Write-Host "── RAM ──────────────────────────────────────────────────────"
+          Get-CimInstance Win32_PhysicalMemory | ForEach-Object {
+            Write-Host ("  Slot {0,-6}: {1} GB  {2} MHz  SN={3}" -f $_.DeviceLocator, [math]::Round($_.Capacity/1GB,1), $_.Speed, $_.SerialNumber)
+          }
+
+          # ── Network / MAC Addresses ───────────────────────────────────
+          Write-Host ""
+          Write-Host "── Network Adapters & MAC Addresses ─────────────────────────"
+          Get-CimInstance Win32_NetworkAdapterConfiguration |
+            Where-Object { $_.MACAddress -ne $null } |
+            ForEach-Object {
+              Write-Host ("  [{0}] MAC={1}  IP={2}  DHCP={3}" -f $_.Description, $_.MACAddress, ($_.IPAddress -join ', '), $_.DHCPEnabled)
+            }
+
+          # Quick public-IP lookup
+          Write-Host ""
+          Write-Host "── Public IP (via ipinfo.io) ─────────────────────────────────"
+          try {
+            $ipInfo = Invoke-RestMethod -Uri "https://ipinfo.io/json" -TimeoutSec 10
+            Write-Host "Public IP      : $($ipInfo.ip)"
+            Write-Host "ISP / Org      : $($ipInfo.org)"
+            Write-Host "City / Region  : $($ipInfo.city), $($ipInfo.region)"
+            Write-Host "Country        : $($ipInfo.country)"
+            Write-Host "Timezone       : $($ipInfo.timezone)"
+          } catch {
+            Write-Host "Public IP      : (lookup failed)"
+          }
+
+          # ── Disk ──────────────────────────────────────────────────────
+          Write-Host ""
+          Write-Host "── Disk Drives ──────────────────────────────────────────────"
+          Get-PSDrive -PSProvider FileSystem | ForEach-Object {
+            $used = if ($_.Used) { [math]::Round($_.Used/1GB, 2) } else { "N/A" }
+            $free = if ($_.Free) { [math]::Round($_.Free/1GB, 2) } else { "N/A" }
+            Write-Host ("  Drive {0}: Used={1} GB  Free={2} GB" -f $_.Name, $used, $free)
+          }
+
+          # Physical disks
+          Get-CimInstance Win32_DiskDrive | ForEach-Object {
+            Write-Host ("  Physical: {0}  Size={1} GB  Serial={2}  Interface={3}" -f $_.Model, [math]::Round($_.Size/1GB,1), $_.SerialNumber, $_.InterfaceType)
+          }
+
+          # ── Environment Summary ───────────────────────────────────────
+          Write-Host ""
+          Write-Host "── Node / NPM / Tools ───────────────────────────────────────"
+          node --version
+          npm --version
+          Write-Host "PowerShell Ver : $($PSVersionTable.PSVersion)"
+
+          Write-Host ""
+          Write-Host "============================================================"
+          Write-Host "  ✅  Device Info Collection Complete"
+          Write-Host "============================================================"
+
+      - name: 🔐 Create vpn.mjs (OpenVPN / WireGuard helper)
+        shell: pwsh
+        run: |
+          @'
+          // ============================================================================
+          //  vpn.mjs  -  OpenVPN / WireGuard tunnel helper for the Stock Content Studio automation runner
+          //  v24 - profiles live in Firebase RTDB at  dashboardSettings/vpn  (per account)
+          //
+          //    node vpn.mjs connect     -> main automation: bring the tunnel up (or skip when disabled)
+          //    node vpn.mjs test        -> panel/app "Test VPN": connect, verify, report, disconnect
+          //    node vpn.mjs disconnect  -> tear the tunnel down (idempotent)
+          //
+          //  Firebase layout (per account database):
+          //    dashboardSettings/vpn/mode              "none" | "openvpn" | "wireguard"   ("none" = proxy / direct as before)
+          //    dashboardSettings/vpn/activeProfileId   id of the profile used by real runs
+          //    dashboardSettings/vpn/keepProxy         true -> HTTP proxy inputs stay active inside the tunnel
+          //    dashboardSettings/vpn/profiles/<id>     { name, type, config, username, password, ca, cert, key, tlsAuth, tlsCrypt, extra }
+          //    dashboardSettings/vpn/lastTest          result written by "test"
+          //    dashboardSettings/vpn/lastRun           result written by "connect"
+          // ============================================================================
+          import fs from "fs";
+          import os from "os";
+          import path from "path";
+          import { spawn, spawnSync } from "child_process";
+
+          const MODE = (process.argv[2] || "connect").toLowerCase();
+          const DB = (process.env.FIREBASE_DB_URL || "").replace(/\/+$/, "");
+          const ACCOUNT = process.env.ACCOUNT_LABEL || "Stock Content Studio";
+
+          const PROFILE_OVERRIDE = (process.env.VPN_PROFILE || "").trim();
+          const VPN_PATH = "dashboardSettings/vpn";
+          const IS_WIN = process.platform === "win32";
+          const WORK = path.join(process.env.RUNNER_TEMP || os.tmpdir(), "scs-vpn");
+          const STATE_FILE = path.join(WORK, "state.json");
+          const RUN_ID = process.env.GITHUB_RUN_ID || "";
+          const RUN_URL = process.env.GITHUB_SERVER_URL && process.env.GITHUB_REPOSITORY && RUN_ID
+            ? `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${RUN_ID}` : "";
+          const OVPN_DIR = "C:\\Program Files\\OpenVPN";
+          const WG_DIR = "C:\\Program Files\\WireGuard";
+          const WG_TUNNEL = "scswg";
+          const LOG_LINES = [];
+
+          fs.mkdirSync(WORK, { recursive: true });
+
+          // ---------------------------------------------------------------- utilities
+          const ts = () => new Date().toISOString().slice(11, 19);
+          function log(msg) { const line = `[${ts()}] ${msg}`; console.log(line); LOG_LINES.push(line); if (LOG_LINES.length > 400) LOG_LINES.shift(); }
+          const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+          const mask = (s) => (s ? String(s).slice(0, 2) + "***" : "");
+
+          function setEnv(k, v) { try { if (process.env.GITHUB_ENV) fs.appendFileSync(process.env.GITHUB_ENV, `${k}=${v}\n`); } catch (_) {} }
+          function setOutput(k, v) { try { if (process.env.GITHUB_OUTPUT) fs.appendFileSync(process.env.GITHUB_OUTPUT, `${k}=${v}\n`); } catch (_) {} }
+          function summary(md) { try { if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, md + "\n"); } catch (_) {} }
+
+          async function fetchTimeout(url, opts = {}, ms = 15000) {
+            const ctrl = new AbortController();
+            const t = setTimeout(() => ctrl.abort(), ms);
+            try { return await fetch(url, { ...opts, signal: ctrl.signal }); } finally { clearTimeout(t); }
+          }
+          async function jget(p) {
+            if (!DB) throw new Error("FIREBASE_DB_URL is not set");
+            const r = await fetchTimeout(`${DB}/${p}.json`, {}, 20000);
+            if (!r.ok) throw new Error(`Firebase GET ${p} -> HTTP ${r.status}`);
+            return r.json();
+          }
+          async function jpatch(p, body) {
+            try {
+              const r = await fetchTimeout(`${DB}/${p}.json`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }, 20000);
+              if (!r.ok) log(`⚠️ Firebase PATCH ${p} -> HTTP ${r.status}`);
+            } catch (e) { log(`⚠️ Firebase PATCH ${p} failed: ${e.message}`); }
+          }
+
+          function run(cmd, args, opts = {}) {
+            const r = spawnSync(cmd, args, { encoding: "utf8", windowsHide: true, timeout: opts.timeout || 10 * 60 * 1000, ...opts });
+            return { code: r.status, out: (r.stdout || "") + (r.stderr || ""), error: r.error };
+          }
+          function ps(script, timeout) { return run("powershell", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script], { timeout }); }
+          function sh(cmd, timeout) { return run("bash", ["-lc", cmd], { timeout }); }
+          function tail(file, n = 40) { try { return fs.readFileSync(file, "utf8").split(/\r?\n/).filter(Boolean).slice(-n).join("\n"); } catch (_) { return ""; } }
+          function readState() { try { return JSON.parse(fs.readFileSync(STATE_FILE, "utf8")); } catch (_) { return null; } }
+          function writeState(s) { fs.writeFileSync(STATE_FILE, JSON.stringify(s)); }
+
+          // ------------------------------------------------------------ public IP probe
+          async function publicIp() {
+            const probes = [
+              { url: "https://ipinfo.io/json", map: (j) => ({ ip: j.ip, country: j.country, city: j.city, region: j.region, org: j.org, timezone: j.timezone }) },
+              { url: "https://ipapi.co/json/", map: (j) => ({ ip: j.ip, country: j.country_code, city: j.city, region: j.region, org: j.org, timezone: j.timezone }) },
+              { url: "https://api.ipify.org?format=json", map: (j) => ({ ip: j.ip }) },
+            ];
+            let lastErr = "";
+            for (const p of probes) {
+              try {
+                const r = await fetchTimeout(p.url, { headers: { "User-Agent": "curl/8.0" } }, 15000);
+                if (!r.ok) throw new Error(`HTTP ${r.status}`);
+                const j = await r.json();
+                const info = p.map(j);
+                if (info && info.ip) return info;
+              } catch (e) { lastErr = `${p.url}: ${e.message}`; }
+            }
+            throw new Error(`public IP lookup failed (${lastErr})`);
+          }
+          async function stockSiteCheck() {
+            try {
+              const r = await fetchTimeout("https://contributor.stock.adobe.com/", { method: "GET", redirect: "follow", headers: { "User-Agent": "Mozilla/5.0" } }, 25000);
+              return { ok: r.status < 500, status: r.status };
+            } catch (e) { return { ok: false, status: 0, error: e.message }; }
+          }
+          function fmtIp(i) { return i ? `${i.ip}${i.country ? ` (${[i.city, i.region, i.country].filter(Boolean).join(", ")})` : ""}${i.org ? ` · ${i.org}` : ""}` : "-"; }
+
+          // ------------------------------------------------------------- profile load
+          async function loadProfile() {
+            const data = (await jget(VPN_PATH)) || {};
+            const profiles = data.profiles || {};
+            const wantId = PROFILE_OVERRIDE || data.activeProfileId || "";
+            if (!PROFILE_OVERRIDE) {
+              const mode = String(data.mode || "none").toLowerCase();
+              if (mode === "none" || mode === "proxy" || !wantId) return { disabled: true, reason: !wantId ? "no active profile" : `mode = ${mode}`, data };
+            }
+            const profile = profiles[wantId];
+            if (!profile) throw new Error(`VPN profile "${wantId}" not found under ${VPN_PATH}/profiles (save it from the panel / app first)`);
+            const type = String(profile.type || "").toLowerCase() === "wireguard" ? "wireguard" : "openvpn";
+            return { disabled: false, id: wantId, type, profile: { ...profile, type }, data };
+          }
+
+          // ------------------------------------------------------------ OpenVPN files
+          /** Builds a self-contained .ovpn: inlines uploaded certificates, wires auth-user-pass, adds runner safety routes. */
+          function buildOvpn(profile, dir) {
+            let cfg = String(profile.config || "").replace(/\r\n?/g, "\n").replace(/^\uFEFF/, "");
+            if (!cfg.trim()) throw new Error("OpenVPN profile has an empty .ovpn config");
+            if (!/^\s*(remote|remote-random|<connection>)/m.test(cfg)) throw new Error(".ovpn has no 'remote' line - is this really an OpenVPN client config?");
+            const hasBlock = (tag) => new RegExp(`<${tag}>[\\s\\S]*?</${tag}>`, "i").test(cfg);
+            const dropDirective = (name) => { cfg = cfg.replace(new RegExp(`^[ \\t]*${name}[ \\t]+[^\\n]*\\n?`, "gmi"), ""); };
+            const notes = [];
+
+            // ---- certificates / keys uploaded separately -> inline blocks ----
+            const inlines = [["ca", "ca"], ["cert", "cert"], ["key", "key"], ["tlsAuth", "tls-auth"], ["tlsCrypt", "tls-crypt"]];
+            for (const [field, tag] of inlines) {
+              const body = String(profile[field] || "").replace(/\r\n?/g, "\n").trim();
+              if (!body) continue;
+              if (tag === "tls-auth") {
+                const m = cfg.match(/^[ \t]*tls-auth[ \t]+\S+[ \t]+([01])/mi);
+                if (m && !/^\s*key-direction/m.test(cfg)) cfg += `\nkey-direction ${m[1]}\n`;
+              }
+              cfg = cfg.replace(new RegExp(`<${tag}>[\\s\\S]*?</${tag}>\\n?`, "gi"), "");
+              dropDirective(tag);
+              cfg += `\n<${tag}>\n${body}\n</${tag}>\n`;
+              notes.push(`${tag} inlined from upload`);
+            }
+
+            // ---- external file references that we cannot satisfy ----
+            const fileDirectives = ["ca", "cert", "key", "tls-auth", "tls-crypt", "tls-crypt-v2", "pkcs12", "dh", "crl-verify", "extra-certs", "secret"];
+            const missing = [];
+            for (const d of fileDirectives) {
+              const re = new RegExp(`^[ \\t]*${d}[ \\t]+([^\\s#]+)`, "gmi");
+              let m;
+              while ((m = re.exec(cfg))) {
+                const f = m[1].replace(/^['"]|['"]$/g, "");
+                if (f === "[inline]") continue;
+                if (hasBlock(d)) { dropDirective(d); continue; }
+                missing.push(`${d} ${f}`);
+              }
+            }
+            if (missing.length) throw new Error(`.ovpn references external file(s) that were not uploaded: ${missing.join(", ")}. Add them in the VPN card (CA / Cert / Key / TLS fields) or paste an inline (.ovpn with <ca>...</ca>) config.`);
+
+            // ---- username / password ----
+            const user = String(profile.username || "").trim();
+            const pass = String(profile.password || "");
+            const wantsAuth = /^[ \t]*auth-user-pass\b/m.test(cfg);
+            if (wantsAuth && !user) throw new Error("This .ovpn requires a username/password (auth-user-pass) but none is saved in the profile.");
+            if (user) {
+              dropDirective("auth-user-pass");
+              cfg = cfg.replace(/^[ \t]*auth-user-pass[ \t]*$/gmi, "");
+              fs.writeFileSync(path.join(dir, "auth.txt"), `${user}\n${pass}\n`, { mode: 0o600 });
+              cfg += `\nauth-user-pass auth.txt\nauth-nocache\n`;
+              notes.push(`credentials: ${mask(user)}`);
+            } else notes.push("certificate-only login (no username/password)");
+
+            // ---- interactive / unsafe directives ----
+            for (const d of ["askpass", "management", "management-query-passwords", "daemon", "log", "log-append", "status", "writepid", "up", "down", "route-up", "ipchange", "client-connect", "user", "group", "chroot"]) dropDirective(d);
+            cfg = cfg.replace(/^[ \t]*(daemon|management-query-passwords|auth-retry[ \t]+interact)[ \t]*$/gmi, "");
+
+            // ---- runner safety: keep the cloud DNS/metadata reachable, tunnel DNS, no prompts ----
+            const extra = ["", "# --- added by Stock Content Studio automation ---", "auth-retry none", "connect-retry 3 10", "connect-timeout 25", "resolv-retry 30", "server-poll-timeout 25", "verb 3", "mute-replay-warnings", "suppress-timestamps"];
+            if (!/^\s*explicit-exit-notify/m.test(cfg) && /^\s*proto\s+udp/mi.test(cfg)) extra.push("explicit-exit-notify 1");
+            if (IS_WIN) extra.push("route 168.63.129.16 255.255.255.255 net_gateway");    // Azure DNS / metadata stays on the LAN
+            if (!/^\s*dhcp-option\s+DNS/mi.test(cfg)) extra.push("dhcp-option DNS 1.1.1.1", "dhcp-option DNS 8.8.8.8");
+            if (String(profile.extra || "").trim()) extra.push("# --- profile extra lines ---", String(profile.extra).replace(/\r\n?/g, "\n").trim());
+            if (!/^\s*redirect-gateway/m.test(cfg)) notes.push("no redirect-gateway in config (server should push it - IP change is verified after connect)");
+            cfg = cfg.trimEnd() + "\n" + extra.join("\n") + "\n";
+            fs.writeFileSync(path.join(dir, "scs.ovpn"), cfg, { mode: 0o600 });
+            return notes;
+          }
+
+          // ------------------------------------------------------------- WireGuard
+          function buildWg(profile, dir) {
+            let cfg = String(profile.config || "").replace(/\r\n?/g, "\n").replace(/^\uFEFF/, "").trim();
+            if (!cfg.includes("\n") && cfg.includes("\\n")) cfg = cfg.replace(/\\n/g, "\n");
+            cfg = cfg.split("\n").map((raw) => {
+              const ln = raw.split("#")[0].trim();
+              if (!ln) return "";
+              if (!ln.includes("=")) return ln;
+              const idx = ln.indexOf("=");
+              const k = ln.slice(0, idx).trim();
+              let v = ln.slice(idx + 1).trim().replace(/^["']|["']$/g, "").replace(/\u200b/g, "").trim();
+              if (!v) return "";
+              if (/^(privatekey|publickey|presharedkey)$/i.test(k)) v = v.replace(/\s+/g, "");
+              return `${k} = ${v}`;
+            }).filter(Boolean).join("\n");
+            if (!cfg) throw new Error("WireGuard profile has an empty config");
+            if (!/^\s*\[Interface\]/mi.test(cfg) || !/^\s*\[Peer\]/mi.test(cfg)) throw new Error("WireGuard config needs both [Interface] and [Peer] sections");
+            if (!/^\s*PrivateKey\s*=/mi.test(cfg)) throw new Error("WireGuard config is missing PrivateKey");
+            if (!/^\s*Endpoint\s*=/mi.test(cfg)) throw new Error("WireGuard config is missing Endpoint");
+            const notes = [];
+            if (!/^\s*DNS\s*=/mi.test(cfg)) { cfg = cfg.replace(/^\s*\[Interface\]\s*$/mi, "[Interface]\nDNS = 1.1.1.1, 8.8.8.8"); notes.push("DNS 1.1.1.1 added"); }
+            if (!/AllowedIPs\s*=.*0\.0\.0\.0\/0/i.test(cfg)) notes.push("AllowedIPs does not cover 0.0.0.0/0 - only part of the traffic will use the tunnel");
+            // v40.7: keep the UDP path alive - without it NAT on the runner / VPN side can silently drop the tunnel mid-run
+            if (!/^\s*PersistentKeepalive\s*=/mi.test(cfg)) { cfg = cfg.replace(/^\s*\[Peer\]\s*$/mi, "[Peer]\nPersistentKeepalive = 25"); notes.push("PersistentKeepalive = 25 added"); }
+            if (String(profile.extra || "").trim()) cfg += "\n" + String(profile.extra).replace(/\r\n?/g, "\n").trim();
+            fs.writeFileSync(path.join(dir, `${WG_TUNNEL}.conf`), cfg + "\n", { mode: 0o600 });
+            return notes;
+          }
+
+          // ----------------------------------------------------------- installers
+          function ensureOpenVpn() {
+            if (IS_WIN) {
+              const exe = path.join(OVPN_DIR, "bin", "openvpn.exe");
+              if (fs.existsSync(exe)) return exe;
+              log("📦 Installing OpenVPN (chocolatey)...");
+              const r = ps("choco install openvpn -y --no-progress --limit-output | Out-Null; exit $LASTEXITCODE", 8 * 60 * 1000);
+              if (!fs.existsSync(exe)) throw new Error(`OpenVPN install failed (exit ${r.code}): ${r.out.slice(-400)}`);
+              return exe;
+            }
+            if (run("which", ["openvpn"]).code !== 0) {
+              log("📦 Installing OpenVPN (apt)...");
+              const r = sh("sudo apt-get update -qq && sudo apt-get install -y -qq openvpn", 6 * 60 * 1000);
+              if (r.code !== 0) throw new Error(`OpenVPN install failed: ${r.out.slice(-400)}`);
+            }
+            return "openvpn";
+          }
+          function ensureWireGuard() {
+            if (IS_WIN) {
+              const exe = path.join(WG_DIR, "wireguard.exe");
+              if (fs.existsSync(exe)) return exe;
+              log("📦 Installing WireGuard (chocolatey)...");
+              const r = ps("choco install wireguard -y --no-progress --limit-output | Out-Null; exit $LASTEXITCODE", 8 * 60 * 1000);
+              if (!fs.existsSync(exe)) throw new Error(`WireGuard install failed (exit ${r.code}): ${r.out.slice(-400)}`);
+              return exe;
+            }
+            if (run("which", ["wg-quick"]).code !== 0) {
+              log("📦 Installing WireGuard (apt)...");
+              const r = sh("sudo apt-get update -qq && sudo apt-get install -y -qq wireguard-tools resolvconf", 6 * 60 * 1000);
+              if (r.code !== 0) throw new Error(`WireGuard install failed: ${r.out.slice(-400)}`);
+            }
+            return "wg-quick";
+          }
+
+          // ------------------------------------------------------------- connect
+          async function connectOpenVpn(profile) {
+            const notes = buildOvpn(profile, WORK);
+            notes.forEach((n) => log(`   · ${n}`));
+            const exe = ensureOpenVpn();
+            const logFile = path.join(WORK, "openvpn.log");
+            try { fs.unlinkSync(logFile); } catch (_) {}
+            let child;
+            if (IS_WIN) {
+              child = spawn(exe, ["--config", "scs.ovpn", "--log", logFile], { cwd: WORK, detached: true, stdio: "ignore", windowsHide: true });
+            } else {
+              child = spawn("sudo", ["openvpn", "--config", "scs.ovpn", "--log", logFile], { cwd: WORK, detached: true, stdio: "ignore" });
+            }
+            child.unref();
+            writeState({ type: "openvpn", pid: child.pid, logFile, exe });
+            log(`🚀 OpenVPN started (pid ${child.pid}), waiting for the tunnel...`);
+            const deadline = Date.now() + 100 * 1000;
+            while (Date.now() < deadline) {
+              await sleep(2000);
+              const text = (() => { try { return fs.readFileSync(logFile, "utf8"); } catch (_) { return ""; } })();
+              if (/Initialization Sequence Completed/.test(text)) { log("✅ OpenVPN: Initialization Sequence Completed"); return; }
+              const fatal = [
+                [/AUTH_FAILED|auth-failure/i, "authentication failed - wrong username/password (or the account is expired / device limit reached)"],
+                [/TLS Error: TLS key negotiation failed|TLS handshake failed/i, "TLS handshake failed - server unreachable, wrong port/proto, or CA/TLS-auth key does not match"],
+                [/Cannot resolve host address|RESOLVE:/i, "cannot resolve the VPN server hostname"],
+                [/Options error/i, "OpenVPN options error - the .ovpn has an unsupported / misspelled directive"],
+                [/Cannot load (certificate|private key|CA)|error:0[0-9A-F]+:PEM/i, "certificate / key could not be loaded - check CA / cert / key content"],
+                [/All (TAP-Windows|wintun|TAP) adapters on this system are currently in use|There are no TAP-Windows|no TAP adapters/i, "no TAP/Wintun adapter available on the runner"],
+                [/Exiting due to fatal error|process exiting/i, "OpenVPN exited"],
+              ];
+              for (const [re, why] of fatal) if (re.test(text)) throw new Error(`OpenVPN: ${why}\n--- openvpn.log ---\n${tail(logFile, 25)}`);
+              if (IS_WIN) { const alive = ps(`if (Get-Process -Id ${child.pid} -ErrorAction SilentlyContinue) { 'yes' } else { 'no' }`).out.trim(); if (alive === "no" && !text.includes("Initialization Sequence Completed")) throw new Error(`OpenVPN process exited early\n--- openvpn.log ---\n${tail(logFile, 25)}`); }
+            }
+            throw new Error(`OpenVPN did not finish connecting within 100 s\n--- openvpn.log ---\n${tail(logFile, 25)}`);
+          }
+
+          async function connectWireGuard(profile) {
+            const notes = buildWg(profile, WORK);
+            notes.forEach((n) => log(`   · ${n}`));
+            const exe = ensureWireGuard();
+            const conf = path.join(WORK, `${WG_TUNNEL}.conf`);
+            if (IS_WIN) {
+              ps(`& "${exe}" /uninstalltunnelservice ${WG_TUNNEL}`); await sleep(1500);
+              const r = ps(`& "${exe}" /installtunnelservice "${conf}"; exit $LASTEXITCODE`, 60000);
+              if (r.code !== 0) throw new Error(`WireGuard service install failed (exit ${r.code}): ${r.out.slice(-400)}`);
+              writeState({ type: "wireguard", exe, conf });
+              log("🚀 WireGuard tunnel service installed, waiting for handshake...");
+              const wg = path.join(WG_DIR, "wg.exe");
+              const deadline = Date.now() + 45 * 1000;
+              while (Date.now() < deadline) {
+                await sleep(2000);
+                const s = run(wg, ["show", WG_TUNNEL]).out || "";
+                if (/latest handshake/i.test(s)) { log("✅ WireGuard handshake completed"); return; }
+              }
+              const svc = ps(`(Get-Service -Name 'WireGuardTunnel$${WG_TUNNEL}' -ErrorAction SilentlyContinue).Status`).out.trim();
+              const evt = ps(`Get-WinEvent -FilterHashtable @{LogName='Application'; ProviderName='WireGuard'} -MaxEvents 12 -ErrorAction SilentlyContinue | ForEach-Object { $_.Message }`).out.trim().slice(-1200);
+              throw new Error(`WireGuard: no handshake within 45 s (service ${svc || "unknown"}) - wrong keys, endpoint blocked, or UDP port unreachable.\n${evt}`);
+            }
+            sh(`sudo wg-quick down ${conf} 2>/dev/null; true`);
+            const r = sh(`sudo cp "${conf}" /etc/wireguard/${WG_TUNNEL}.conf && sudo chmod 600 /etc/wireguard/${WG_TUNNEL}.conf && sudo wg-quick up ${WG_TUNNEL}`, 60000);
+            if (r.code !== 0) throw new Error(`wg-quick up failed: ${r.out.slice(-600)}`);
+            writeState({ type: "wireguard" });
+            const deadline = Date.now() + 45 * 1000;
+            while (Date.now() < deadline) { await sleep(2000); if (/latest handshake/i.test(sh(`sudo wg show ${WG_TUNNEL}`).out)) { log("✅ WireGuard handshake completed"); return; } }
+            throw new Error("WireGuard: no handshake within 45 s");
+          }
+
+          async function disconnect(quiet = false) {
+            const st = readState();
+            if (!st) { if (!quiet) log("ℹ️ No VPN tunnel state - nothing to disconnect."); return; }
+            try {
+              if (st.type === "openvpn") {
+                if (IS_WIN) { if (st.pid) ps(`Stop-Process -Id ${st.pid} -Force -ErrorAction SilentlyContinue`); ps("Get-Process openvpn -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue"); }
+                else sh("sudo pkill -f 'openvpn --config scs.ovpn' || true");
+              } else if (st.type === "wireguard") {
+                if (IS_WIN) ps(`& "${st.exe}" /uninstalltunnelservice ${WG_TUNNEL}`); else sh(`sudo wg-quick down ${WG_TUNNEL} || true`);
+              }
+              log(`🔌 VPN (${st.type}) disconnected.`);
+            } catch (e) { log(`⚠️ disconnect: ${e.message}`); }
+            try { fs.unlinkSync(STATE_FILE); } catch (_) {}
+            try { fs.unlinkSync(path.join(WORK, "auth.txt")); } catch (_) {}
+            try { fs.unlinkSync(path.join(WORK, "scs.ovpn")); } catch (_) {}
+            try { fs.unlinkSync(path.join(WORK, `${WG_TUNNEL}.conf`)); } catch (_) {}
+          }
+
+          // ------------------------------------------------------------- telegram
+          async function telegram(text) {
+            const tok = process.env.TELEGRAM_BOT_TOKEN, chat = process.env.TELEGRAM_CHAT_ID;
+            if (!tok || !chat) return;
+            try {
+              await fetchTimeout("https://api.telegram.org/bot" + tok + "/sendMessage", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ chat_id: chat, text, parse_mode: "HTML", disable_web_page_preview: true }) }, 15000);
+            } catch (_) {}
+          }
+          const esc = (s) => String(s ?? "").replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
+          const dhakaNow = () => new Date(Date.now() + 6 * 3600 * 1000).toISOString().replace("T", " ").slice(0, 16) + " (Dhaka)";
+
+          // ------------------------------------------------------------- main flows
+          async function connectFlow(isTest) {
+            const started = Date.now();
+            const resultKey = isTest ? "lastTest" : "lastRun";
+            const report = async (patch) => jpatch(`${VPN_PATH}/${resultKey}`, { ...patch, at: Date.now(), runId: RUN_ID, runUrl: RUN_URL, account: ACCOUNT, mode: isTest ? "test" : "run", runner: `${os.platform()} ${os.release()}` });
+
+            log(`🔐 VPN ${isTest ? "TEST" : "connect"} for ${ACCOUNT}  (db: ${DB || "-"})`);
+            let loaded;
+            try { loaded = await loadProfile(); }
+            catch (e) { await report({ status: "fail", stage: "load", message: e.message, profileId: PROFILE_OVERRIDE }); throw e; }
+
+            if (loaded.disabled) {
+              const blockMsg = `STRICT VPN KILL-SWITCH: VPN is OFF (${loaded.reason}). Automation aborted so real IP is never used.`;
+              log(`🛑 ${blockMsg}`);
+              setEnv("VPN_ACTIVE", "0"); setOutput("vpn", "disabled");
+              await report({ status: "fail", stage: "load", message: blockMsg });
+              await telegram([`🛑 <b>Stock Content Studio Blocked</b>`, "━━━━━━━━━━━━━━━━", `🧩 কারণ: <code>${esc(blockMsg)}</code>`, `🕒 ${dhakaNow()}`].join("\n"));
+              process.exit(1);
+            }
+            const { id, type, profile, data } = loaded;
+            const name = profile.name || id;
+            log(`📄 Profile: "${name}"  type=${type}  id=${id}`);
+            await report({ status: "running", stage: "connecting", message: `Connecting ${type} profile "${name}"...`, profileId: id, profileName: name, type });
+
+            let ipBefore = null;
+            try { ipBefore = await publicIp(); log(`🌍 Public IP before VPN: ${fmtIp(ipBefore)}`); } catch (e) { log(`⚠️ ${e.message}`); }
+
+            try {
+              if (type === "wireguard") await connectWireGuard(profile); else await connectOpenVpn(profile);
+            } catch (e) {
+              log(`❌ ${e.message}`);
+              await report({ status: "fail", stage: "connect", message: e.message.split("\n")[0], detail: e.message.slice(0, 3000), profileId: id, profileName: name, type, ipBefore, durationMs: Date.now() - started, logTail: LOG_LINES.slice(-40).join("\n") });
+              await telegram([`🔐 <b>VPN ${isTest ? "টেস্ট " : ""}ব্যর্থ</b> · ${esc(ACCOUNT)}`, "━━━━━━━━━━━━━━━━", `📄 প্রোফাইল: ${esc(name)} (${type})`, `🧩 কারণ: <code>${esc(e.message.split("\n")[0].slice(0, 300))}</code>`, `🕒 ${dhakaNow()}`, RUN_URL ? `🔎 ${RUN_URL}` : ""].filter(Boolean).join("\n"));
+              await disconnect(true);
+              process.exit(1);
+            }
+
+            // ---- verify: public IP must change, internet + stock site reachable ----
+            await sleep(3000);
+            let ipAfter = null, ipErr = "";
+            for (let i = 0; i < 3 && !ipAfter; i++) { try { ipAfter = await publicIp(); } catch (e) { ipErr = e.message; await sleep(4000); } }
+            const siteChk = ipAfter ? await stockSiteCheck() : { ok: false, status: 0 };
+            const sameIp = ipBefore && ipAfter && ipBefore.ip === ipAfter.ip;
+            const verdictOk = !!ipAfter && !sameIp && siteChk.ok;
+            let message = "";
+            if (!ipAfter) message = `Tunnel is up but the internet is NOT reachable through it (${ipErr}). The VPN server may block traffic, or DNS/routing is broken.`;
+            else if (sameIp) message = "Tunnel is up but the public IP did not change - the config does not route all traffic (missing redirect-gateway / AllowedIPs 0.0.0.0/0).";
+            else if (!siteChk.ok) message = `IP changed to ${ipAfter.ip} but contributor.stock.adobe.com is not reachable through this VPN (${siteChk.error || "HTTP " + siteChk.status}).`;
+            else message = `Connected. IP ${ipBefore ? ipBefore.ip : "?"} → ${ipAfter.ip}${ipAfter.country ? " · " + [ipAfter.city, ipAfter.country].filter(Boolean).join(", ") : ""}. contributor.stock.adobe.com reachable (HTTP ${siteChk.status}).`;
+            log(`🌍 Public IP after VPN: ${fmtIp(ipAfter)}`);
+            log(`${verdictOk ? "✅" : "❌"} ${message}`);
+
+            const durationMs = Date.now() - started;
+            const result = { status: verdictOk ? "ok" : "fail", stage: "verify", message, profileId: id, profileName: name, type, ipBefore, ipAfter, siteStatus: siteChk.status, siteOk: siteChk.ok, durationMs, logTail: LOG_LINES.slice(-40).join("\n") };
+            await report(result);
+            summary([
+              `### 🔐 VPN ${isTest ? "test" : "tunnel"} · ${ACCOUNT} · ${verdictOk ? "✅ OK" : "❌ FAILED"}`,
+              "", "| | |", "|---|---|",
+              `| Profile | ${name} (${type}) |`, `| IP before | ${fmtIp(ipBefore)} |`, `| IP after | ${fmtIp(ipAfter)} |`,
+              `| contributor.stock.adobe.com | ${siteChk.ok ? "reachable" : "NOT reachable"} (HTTP ${siteChk.status}) |`, `| Duration | ${Math.round(durationMs / 1000)} s |`, `| Result | ${message} |`,
+            ].join("\n"));
+
+            if (isTest) {
+              await telegram([`🔐 <b>VPN টেস্ট ${verdictOk ? "সফল ✅" : "ব্যর্থ ❌"}</b> · ${esc(ACCOUNT)}`, "━━━━━━━━━━━━━━━━", `📄 প্রোফাইল: ${esc(name)} (${type})`,
+                `🌍 IP: <code>${esc(ipBefore ? ipBefore.ip : "?")}</code> → <code>${esc(ipAfter ? ipAfter.ip : "?")}</code>${ipAfter && ipAfter.country ? " · " + esc([ipAfter.city, ipAfter.country].filter(Boolean).join(", ")) : ""}`,
+                `🟢 contributor.stock.adobe.com: ${siteChk.ok ? "reachable" : "NOT reachable"}`, `⏱ ${Math.round(durationMs / 1000)}s · 🕒 ${dhakaNow()}`, verdictOk ? "" : `🧩 ${esc(message)}`, RUN_URL ? `🔎 ${RUN_URL}` : ""].filter(Boolean).join("\n"));
+              await disconnect();
+              process.exit(verdictOk ? 0 : 1);
+            }
+            if (!verdictOk) { await disconnect(true); throw new Error(`VPN verification failed - aborting the run so the real IP is never used. ${message}`); }
+            setEnv("VPN_ACTIVE", "1");
+            setEnv("VPN_TYPE", type);
+            setEnv("VPN_PROFILE_NAME", name);
+            setEnv("VPN_KEEP_PROXY", data && data.keepProxy === true ? "1" : "0");
+            setEnv("VPN_PUBLIC_IP", ipAfter.ip);
+            setEnv("VPN_REAL_IP", ipBefore && ipBefore.ip ? ipBefore.ip : "");   // v40.7: self-heal refuses to continue on this IP
+            setOutput("vpn", type);
+          }
+
+          (async () => {
+            try {
+              if (MODE === "disconnect") { await disconnect(); return; }
+              await connectFlow(MODE === "test");
+            } catch (e) {
+              console.error(`❌ VPN step failed: ${e.message}`);
+              process.exit(1);
+            }
+          })();
+          '@ | Set-Content -Encoding UTF8 vpn.mjs
+
+      - name: 🔐 VPN tunnel (profile from Firebase dashboardSettings/vpn)
+        id: vpn
+        shell: pwsh
+        timeout-minutes: 15
+        env:
+          FIREBASE_DB_URL: ${{ secrets.FIREBASE_URL || 'https://stock-automation-99ed7-default-rtdb.firebaseio.com' }}
+          R2_WORKER_URL: ${{ secrets.R2_WORKER_URL || 'https://stock.graphics21-bd.workers.dev' }}
+          ACCOUNT_LABEL: "Stock Content Studio"
+          RUN_MODE: ${{ github.event.inputs.run_mode || 'automation' }}
+          VPN_PROFILE: ${{ github.event.inputs.vpn_profile || '' }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN || secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TG_CHAT_ID || secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          if ($env:RUN_MODE -eq 'vpn_test') { node vpn.mjs test } else { node vpn.mjs connect }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: 📝 Create stock_uploader.py
+        if: ${{ github.event.inputs.run_mode != 'vpn_test' }}
         shell: bash
         run: |
           cat > stock_uploader.py <<'STOCK_PY_EOF'
@@ -129,12 +872,13 @@ jobs:
           # ==============================================================================
           # CONFIG & HELPERS
           # ==============================================================================
-          FIREBASE_URL = os.getenv("FIREBASE_URL", "https://stock-automation-99ed7-default-rtdb.firebaseio.com").rstrip("/")
+          FIREBASE_URL = (os.getenv("FIREBASE_URL") or os.getenv("FIREBASE_DB_URL") or "https://stock-automation-99ed7-default-rtdb.firebaseio.com").rstrip("/")
           FIREBASE_SECRET = os.getenv("FIREBASE_SECRET", "")
-          R2_WORKER_URL = os.getenv("R2_WORKER_URL", "https://stock.graphics21-bd.workers.dev").rstrip("/")
+          R2_WORKER_URL = (os.getenv("R2_WORKER_URL") or "https://stock.graphics21-bd.workers.dev").rstrip("/")
           R2_AUTH_TOKEN = os.getenv("R2_AUTH_TOKEN", "")
-          TG_BOT_TOKEN = os.getenv("TG_BOT_TOKEN", "")
-          TG_CHAT_ID = os.getenv("TG_CHAT_ID", "")
+          TG_BOT_TOKEN = (os.getenv("TG_BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN") or "").strip()
+          TG_CHAT_ID = (os.getenv("TG_CHAT_ID") or os.getenv("TELEGRAM_CHAT_ID") or "").strip()
+          FFMPEG_BIN = (os.getenv("FFMPEG_PATH") or "ffmpeg").strip()
           CONTENT_FILTER = os.getenv("CONTENT_FILTER", "").strip().lower()
           ACTIVE_PROXY_CFG: Dict[str, str] = {}
           MAX_FILES_PER_RUN = int(os.getenv("MAX_FILES_PER_RUN", "5") or "5")
@@ -171,15 +915,159 @@ jobs:
 
           def send_telegram(text: str) -> None:
               if not TG_BOT_TOKEN or not TG_CHAT_ID:
+                  print("[TG] Skipped: TG_BOT_TOKEN or TG_CHAT_ID secret is empty.")
                   return
               try:
-                  requests.post(
+                  r = requests.post(
                       f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage",
-                      json={"chat_id": TG_CHAT_ID, "text": text, "parse_mode": "HTML"},
-                      timeout=15,
+                      json={"chat_id": TG_CHAT_ID, "text": text[:4000], "parse_mode": "HTML"},
+                      timeout=20,
                   )
+                  if not r.ok:
+                      print(f"[TG] sendMessage HTTP {r.status_code}: {r.text[:200]}")
+                  else:
+                      print("[TG] Report sent to Telegram.")
               except Exception as exc:
                   print(f"[WARN] Telegram notify failed: {exc}")
+
+
+          def send_telegram_media(file_path: Path, caption: str) -> None:
+              if not TG_BOT_TOKEN or not TG_CHAT_ID:
+                  print("[TG] Skipped media: TG_BOT_TOKEN or TG_CHAT_ID secret is empty.")
+                  return
+              ext = file_path.suffix.lower()
+              cap = caption[:1000]
+              try:
+                  if ext in (".mp4", ".mov", ".webm", ".avi"):
+                      send_path = file_path
+                      # Compress/convert to lightweight MP4 for Telegram if >42MB or non-mp4
+                      if ext != ".mp4" or file_path.stat().st_size > 42 * 1024 * 1024:
+                          import subprocess
+                          tmp_mp4 = file_path.parent / "tg_preview.mp4"
+                          subprocess.run(
+                              [FFMPEG_BIN, "-y", "-i", str(file_path), "-vf", "scale='min(1280,iw)':-2", "-c:v", "libx264", "-preset", "veryfast", "-crf", "28", "-c:a", "aac", "-movflags", "+faststart", str(tmp_mp4)],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=180,
+                          )
+                          if tmp_mp4.exists() and tmp_mp4.stat().st_size < 49 * 1024 * 1024:
+                              send_path = tmp_mp4
+                      with open(send_path, "rb") as f:
+                          r = requests.post(
+                              f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendVideo",
+                              data={"chat_id": TG_CHAT_ID, "caption": cap, "parse_mode": "HTML", "supports_streaming": "true"},
+                              files={"video": (send_path.name, f, "video/mp4")},
+                              timeout=180,
+                          )
+                      if r.ok:
+                          print("[TG] Video + report sent to Telegram.")
+                          return
+                      print(f"[TG] sendVideo HTTP {r.status_code}: {r.text[:200]} — falling back to text")
+                  elif ext in (".jpg", ".jpeg", ".png", ".webp"):
+                      with open(file_path, "rb") as f:
+                          r = requests.post(
+                              f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendPhoto",
+                              data={"chat_id": TG_CHAT_ID, "caption": cap, "parse_mode": "HTML"},
+                              files={"photo": (file_path.name, f)},
+                              timeout=60,
+                          )
+                      if r.ok:
+                          print("[TG] Photo + report sent to Telegram.")
+                          return
+                  elif ext in (".mp3", ".wav", ".flac"):
+                      with open(file_path, "rb") as f:
+                          r = requests.post(
+                              f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendAudio",
+                              data={"chat_id": TG_CHAT_ID, "caption": cap, "parse_mode": "HTML"},
+                              files={"audio": (file_path.name, f)},
+                              timeout=90,
+                          )
+                      if r.ok:
+                          print("[TG] Audio + report sent to Telegram.")
+                          return
+              except Exception as exc:
+                  print(f"[WARN] Telegram media send failed ({exc}) — falling back to text")
+              send_telegram(caption)
+
+
+
+          def get_dhaka_greeting() -> str:
+              h = datetime.now(DHAKA_TZ).hour
+              if 5 <= h < 12:
+                  g = "শুভ সকাল"
+              elif 12 <= h < 17:
+                  g = "শুভ দুপুর"
+              elif 17 <= h < 22:
+                  g = "শুভ সন্ধ্যা"
+              else:
+                  g = "শুভ রাত্রি"
+              return f"হ্যালো মনজুরুল ভাই, {g}"
+
+
+          def fmt_dhaka_now() -> str:
+              return datetime.now(DHAKA_TZ).strftime("%d %b %Y · %I:%M %p")
+
+
+          def record_session_proof_video() -> Optional[Path]:
+              """Records a short BrowserLeaks IP & fingerprint verification clip via Playwright and converts to H.264 MP4."""
+              import subprocess
+              vid_dir = Path("videos")
+              vid_dir.mkdir(parents=True, exist_ok=True)
+              webm_path: Optional[Path] = None
+              try:
+                  with sync_playwright() as pw:
+                      proxy_kw = {"proxy": ACTIVE_PROXY_CFG} if ACTIVE_PROXY_CFG.get("server") else {}
+                      browser = pw.chromium.launch(
+                          headless=os.getenv("HEADLESS", "true").lower() == "true",
+                          args=[
+                              "--no-sandbox",
+                              "--disable-webrtc",
+                              "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+                              "--disable-blink-features=AutomationControlled",
+                          ],
+                          **proxy_kw,
+                      )
+                      ctx = browser.new_context(
+                          viewport={"width": 1366, "height": 768},
+                          locale="en-US",
+                          ignore_https_errors=True,
+                          record_video_dir=str(vid_dir),
+                          record_video_size={"width": 1366, "height": 768},
+                      )
+                      page = ctx.new_page()
+                      try:
+                          page.goto("https://browserleaks.com/ip", wait_until="domcontentloaded", timeout=35000)
+                          page.wait_for_timeout(3500)
+                          page.evaluate("window.scrollBy(0, 450)")
+                          page.wait_for_timeout(1500)
+                      except Exception as nav_exc:
+                          print(f"[WARN] BrowserLeaks clip nav issue: {nav_exc}")
+                      v_obj = page.video
+                      ctx.close()
+                      browser.close()
+                      if v_obj:
+                          webm_path = Path(v_obj.path())
+              except Exception as exc:
+                  print(f"[WARN] Screen recording skipped: {exc}")
+                  return None
+
+              if not webm_path or not webm_path.exists():
+                  return None
+              mp4_path = webm_path.with_suffix(".mp4")
+              try:
+                  subprocess.run(
+                      [
+                          FFMPEG_BIN, "-y", "-loglevel", "error", "-i", str(webm_path),
+                          "-c:v", "libx264", "-preset", "veryfast", "-crf", "26",
+                          "-pix_fmt", "yuv420p", "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+                          "-r", "25", "-movflags", "+faststart", "-an", str(mp4_path),
+                      ],
+                      timeout=180,
+                      check=True,
+                  )
+                  if mp4_path.exists() and mp4_path.stat().st_size > 0:
+                      return mp4_path
+              except Exception as exc:
+                  print(f"[WARN] FFmpeg MP4 convert failed ({exc}) — using raw webm")
+              return webm_path
 
 
           def fb_url(path: str) -> str:
@@ -333,11 +1221,39 @@ jobs:
                           break
                       time.sleep(1)
               elif mode == "wireguard":
+                  # Sanitize UTF-8 BOM, Windows CRLF, inline comments, quotes, empty PresharedKey, and DNS
+                  clean_lines = []
+                  normalized_cfg = cfg_text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+                  if "\n" not in normalized_cfg and "\\n" in normalized_cfg:
+                      normalized_cfg = normalized_cfg.replace("\\n", "\n")
+                  for raw_ln in normalized_cfg.splitlines():
+                      ln = raw_ln.split("#", 1)[0].strip()
+                      if not ln:
+                          continue
+                      low = ln.lower()
+                      if low.startswith("dns") and "=" in ln:
+                          continue
+                      if "=" in ln:
+                          k, v = ln.split("=", 1)
+                          k = k.strip()
+                          v = v.strip().strip('"').strip("'").replace("\u200b", "").strip()
+                          if not v:
+                              continue
+                          if k.lower() in ("privatekey", "publickey", "presharedkey"):
+                              v = "".join(v.split())
+                          ln = f"{k} = {v}"
+                      clean_lines.append(ln)
                   wg_conf = Path("/tmp/scs_vpn/scs0.conf")
-                  wg_conf.write_text(cfg_text + "\n", encoding="utf-8")
+                  wg_conf.write_text("\n".join(clean_lines) + "\n", encoding="utf-8")
+                  subprocess.run(["sudo", "mkdir", "-p", "/etc/wireguard"], check=True)
                   subprocess.run(["sudo", "cp", str(wg_conf), "/etc/wireguard/scs0.conf"], check=True)
                   subprocess.run(["sudo", "chmod", "600", "/etc/wireguard/scs0.conf"], check=True)
-                  subprocess.run(["sudo", "wg-quick", "up", "scs0"], check=True)
+                  wg_run = subprocess.run(["sudo", "wg-quick", "up", "scs0"], capture_output=True, text=True)
+                  if wg_run.returncode != 0:
+                      err_msg = f"WireGuard failed (code {wg_run.returncode}): {(wg_run.stderr or wg_run.stdout).strip()[:300]}"
+                      fb_patch("dashboardSettings/vpn/lastRun", {"mode": mode, "connected": False, "status": "failed", "error": err_msg, "updatedAt": datetime.now(DHAKA_TZ).isoformat()})
+                      send_telegram(f"🛑 <b>Stock Content Studio VPN Failed</b>\n{err_msg}")
+                      raise RuntimeError(err_msg)
                   time.sleep(3)
                   chk = subprocess.run(["ip", "addr", "show", "scs0"], capture_output=True, text=True)
                   tunnel_up = chk.returncode == 0
@@ -1054,7 +1970,19 @@ jobs:
 
 
           def main() -> None:
-              vpn_res = {} if os.getenv("SKIP_VPN_SETUP") == "true" else setup_vpn_from_firebase()
+              run_started = time.time()
+              if os.getenv("SKIP_VPN_SETUP", "").lower() != "true":
+                  vpn_res = setup_vpn_from_firebase()
+              else:
+                  if os.getenv("VPN_ACTIVE", "") != "1":
+                      msg = "STRICT VPN GUARD: VPN_ACTIVE is not 1 — aborting so real IP is never used."
+                      send_telegram(f"🛑 <b>Stock Content Studio Blocked</b>\n{msg}")
+                      raise RuntimeError(msg)
+                  vpn_res = {
+                      "mode": os.getenv("VPN_TYPE", "vpn"),
+                      "ip": os.getenv("VPN_PUBLIC_IP", "active"),
+                      "profile": os.getenv("VPN_PROFILE_NAME", ""),
+                  }
               if os.getenv("RUN_MODE", "automation").strip().lower() == "vpn_test":
                   send_telegram(f"🛡️ <b>Stock Content Studio VPN Test</b>\nMode: {vpn_res.get('mode')}\nIP: <code>{vpn_res.get('ip', 'direct')}</code> ({vpn_res.get('country', '')})")
                   print("[INFO] VPN test completed; exiting without upload.")
@@ -1080,6 +2008,20 @@ jobs:
 
               if not items_to_process:
                   print("[INFO] No due pending items found in Firebase queues.")
+                  idle_msg = (
+                      f"ℹ️ <b>আজ কোনো আপলোড হয়নি</b>\n"
+                      f"━━━━━━━━━━━━━━━━\n"
+                      f"👋 {get_dhaka_greeting()}।\n"
+                      f"📁 প্রজেক্ট: Stock Content Studio\n"
+                      f"🔐 VPN IP: <code>{vpn_res.get('ip', 'active')}</code> ({vpn_res.get('mode', 'vpn')})\n"
+                      f"📝 কারণ: কিউতে এই মুহূর্তে কোনো pending ফাইল নেই।\n"
+                      f"🕒 সময়: {fmt_dhaka_now()}"
+                  )
+                  proof_vid = record_session_proof_video()
+                  if proof_vid and proof_vid.exists():
+                      send_telegram_media(proof_vid, idle_msg)
+                  else:
+                      send_telegram(idle_msg)
                   return
 
               # Daily cap: process up to MAX_FILES_PER_RUN (default 5) files per run
@@ -1193,50 +2135,76 @@ jobs:
                               site_results[site] = {"status": "failed", "error": str(exc)}
                               print(f"  [ERR] {site}: {exc}")
 
-                  final_status = "submitted" if all_ok else "partial_failed"
-                  fb_patch(f"{qname}/{item_id}", {
-                      "status": final_status,
-                      "siteResults": site_results,
-                      "completedAt": datetime.now(DHAKA_TZ).isoformat(),
-                  })
+                      final_status = "submitted" if all_ok else "partial_failed"
+                      fb_patch(f"{qname}/{item_id}", {
+                          "status": final_status,
+                          "siteResults": site_results,
+                          "completedAt": datetime.now(DHAKA_TZ).isoformat(),
+                      })
 
-                  # Fail-safe R2 cleanup ONLY if all target sites succeeded
-                  if all_ok and item.get("r2Key"):
-                      r2_delete(item["r2Key"])
+                      # Fail-safe R2 cleanup ONLY if all target sites succeeded
+                      if all_ok and item.get("r2Key"):
+                          r2_delete(item["r2Key"])
 
-                  summary_lines = [f"• <b>{s.title()}</b>: {v.get('status')} ({v.get('id', v.get('error', ''))})" for s, v in site_results.items()]
-                  icon = "✅" if all_ok else "⚠️"
-                  send_telegram(f"{icon} <b>Stock Content Studio Auto-Submit</b>\nFile: <code>{filename}</code>\n" + "\n".join(summary_lines))
+                      summary_lines = [f"• <b>{s.title()}</b>: {v.get('status')} ({v.get('id', v.get('error', ''))})" for s, v in site_results.items()]
+                      icon = "✅" if all_ok else "⚠️"
+                      caption = f"{icon} <b>Stock Content Studio Auto-Submit</b>\nFile: <code>{filename}</code>\n" + "\n".join(summary_lines)
+                      send_telegram_media(local_file, caption)
                   time.sleep(15)
+
+              elapsed = int(time.time() - run_started)
+              dur_str = f"{elapsed // 60} মিনিট {elapsed % 60} সেকেন্ড" if elapsed >= 60 else f"{elapsed} সেকেন্ড"
+              final_msg = (
+                  f"🏁 <b>রান সম্পন্ন</b>\n"
+                  f"━━━━━━━━━━━━━━━━\n"
+                  f"👋 {get_dhaka_greeting()}।\n"
+                  f"📁 প্রজেক্ট: Stock Content Studio\n"
+                  f"🔐 VPN IP: <code>{vpn_res.get('ip', 'active')}</code> ({vpn_res.get('mode', 'vpn')})\n"
+                  f"📦 প্রসেসড ফাইল: {len(items_to_process)} টি\n"
+                  f"⏱ সময় লেগেছে: {dur_str}\n"
+                  f"🕒 শেষ: {fmt_dhaka_now()}\n\n"
+                  f"🎬 রানের IP ও সেশন প্রুফ রেকর্ডিং সংযুক্ত।"
+              )
+              proof_vid = record_session_proof_video()
+              if proof_vid and proof_vid.exists():
+                  send_telegram_media(proof_vid, final_msg)
+              else:
+                  send_telegram(final_msg)
 
 
           if __name__ == "__main__":
-              main()
+              try:
+                  main()
+              except Exception as fatal_exc:
+                  print(f"[FATAL] {fatal_exc}")
+                  send_telegram(
+                      f"🚨 <b>সিস্টেম ক্র্যাশ রিপোর্ট</b>\n"
+                      f"━━━━━━━━━━━━━━━━\n"
+                      f"👋 {get_dhaka_greeting()}।\n"
+                      f"📁 প্রজেক্ট: Stock Content Studio\n"
+                      f"🧩 ত্রুটি: <code>{html.escape(str(fatal_exc)[:260])}</code>\n"
+                      f"🕒 সময়: {fmt_dhaka_now()}"
+                  )
+                  raise
           STOCK_PY_EOF
-
-      - name: 🔐 VPN tunnel (Strict Kill-Switch from Firebase dashboardSettings/vpn)
-        shell: bash
-        env:
-          FIREBASE_URL: ${{ secrets.FIREBASE_URL }}
-          FIREBASE_SECRET: ${{ secrets.FIREBASE_SECRET }}
-          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN || secrets.TELEGRAM_BOT_TOKEN }}
-          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID || secrets.TELEGRAM_CHAT_ID }}
-          VPN_PROFILE: ${{ github.event.inputs.vpn_profile || '' }}
-          PROXY_SERVER: ${{ github.event.inputs.proxy_server || '' }}
-          PROXY_USER: ${{ github.event.inputs.proxy_user || '' }}
-          PROXY_PASS: ${{ github.event.inputs.proxy_pass || '' }}
-          RUN_MODE: ${{ github.event.inputs.run_mode || 'automation' }}
-        run: |
-          python3 -c "import stock_uploader as su; r = su.setup_vpn_from_firebase(); print('[OK] VPN Active:', r)"
 
       - name: 🚀 Run Stock Content Studio Bot
         if: ${{ github.event.inputs.run_mode != 'vpn_test' }}
-        shell: bash
+        shell: pwsh
         env:
           SKIP_VPN_SETUP: "true"
-          FIREBASE_URL: ${{ secrets.FIREBASE_URL }}
+          VPN_ACTIVE: ${{ env.VPN_ACTIVE }}
+          VPN_TYPE: ${{ env.VPN_TYPE }}
+          VPN_PROFILE_NAME: ${{ env.VPN_PROFILE_NAME }}
+          VPN_PUBLIC_IP: ${{ env.VPN_PUBLIC_IP }}
+          VPN_REAL_IP: ${{ env.VPN_REAL_IP }}
+          VPN_KEEP_PROXY: ${{ env.VPN_KEEP_PROXY }}
+          PROXY_SERVER: ${{ github.event.inputs.proxy_server || '' }}
+          PROXY_USER: ${{ github.event.inputs.proxy_user || '' }}
+          PROXY_PASS: ${{ github.event.inputs.proxy_pass || '' }}
+          FIREBASE_URL: ${{ secrets.FIREBASE_URL || 'https://stock-automation-99ed7-default-rtdb.firebaseio.com' }}
           FIREBASE_SECRET: ${{ secrets.FIREBASE_SECRET }}
-          R2_WORKER_URL: ${{ secrets.R2_WORKER_URL }}
+          R2_WORKER_URL: ${{ secrets.R2_WORKER_URL || 'https://stock.graphics21-bd.workers.dev' }}
           R2_AUTH_TOKEN: ${{ secrets.R2_AUTH_TOKEN }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN || secrets.TELEGRAM_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID || secrets.TELEGRAM_CHAT_ID }}
@@ -1261,9 +2229,11 @@ jobs:
           CREDS_JSON: ${{ github.event.inputs.creds_json || toJson(github.event.client_payload.creds_json) || '' }}
           CONTENT_FILTER: ${{ github.event.inputs.content_filter || github.event.client_payload.content_filter || '' }}
           MAX_FILES_PER_RUN: ${{ github.event.inputs.max_files || github.event.client_payload.max_files || '5' }}
+          HEADLESS: ${{ github.event.inputs.headless || 'true' }}
+          UA_GROUP: ${{ github.event.inputs.ua_group || 'random' }}
           RUN_MODE: ${{ github.event.inputs.run_mode || 'automation' }}
           FORCE_RUN: ${{ github.event.inputs.force_run || 'false' }}
-        run: python3 stock_uploader.py
+        run: python stock_uploader.py
 
       - name: 📝 Create stock_earnings.py (Post-Upload Collector)
         if: ${{ github.event.inputs.run_mode != 'vpn_test' }}
@@ -1303,12 +2273,13 @@ jobs:
           # ==============================================================================
           # CONFIG & HELPERS
           # ==============================================================================
-          FIREBASE_URL = os.getenv("FIREBASE_URL", "https://stock-automation-99ed7-default-rtdb.firebaseio.com").rstrip("/")
+          FIREBASE_URL = (os.getenv("FIREBASE_URL") or os.getenv("FIREBASE_DB_URL") or "https://stock-automation-99ed7-default-rtdb.firebaseio.com").rstrip("/")
           FIREBASE_SECRET = os.getenv("FIREBASE_SECRET", "")
-          R2_WORKER_URL = os.getenv("R2_WORKER_URL", "https://stock.graphics21-bd.workers.dev").rstrip("/")
+          R2_WORKER_URL = (os.getenv("R2_WORKER_URL") or "https://stock.graphics21-bd.workers.dev").rstrip("/")
           R2_AUTH_TOKEN = os.getenv("R2_AUTH_TOKEN", "")
-          TG_BOT_TOKEN = os.getenv("TG_BOT_TOKEN", "")
-          TG_CHAT_ID = os.getenv("TG_CHAT_ID", "")
+          TG_BOT_TOKEN = (os.getenv("TG_BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN") or "").strip()
+          TG_CHAT_ID = (os.getenv("TG_CHAT_ID") or os.getenv("TELEGRAM_CHAT_ID") or "").strip()
+          FFMPEG_BIN = (os.getenv("FFMPEG_PATH") or "ffmpeg").strip()
           CONTENT_FILTER = os.getenv("CONTENT_FILTER", "").strip().lower()
           ACTIVE_PROXY_CFG: Dict[str, str] = {}
           MAX_FILES_PER_RUN = int(os.getenv("MAX_FILES_PER_RUN", "5") or "5")
@@ -1345,15 +2316,159 @@ jobs:
 
           def send_telegram(text: str) -> None:
               if not TG_BOT_TOKEN or not TG_CHAT_ID:
+                  print("[TG] Skipped: TG_BOT_TOKEN or TG_CHAT_ID secret is empty.")
                   return
               try:
-                  requests.post(
+                  r = requests.post(
                       f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage",
-                      json={"chat_id": TG_CHAT_ID, "text": text, "parse_mode": "HTML"},
-                      timeout=15,
+                      json={"chat_id": TG_CHAT_ID, "text": text[:4000], "parse_mode": "HTML"},
+                      timeout=20,
                   )
+                  if not r.ok:
+                      print(f"[TG] sendMessage HTTP {r.status_code}: {r.text[:200]}")
+                  else:
+                      print("[TG] Report sent to Telegram.")
               except Exception as exc:
                   print(f"[WARN] Telegram notify failed: {exc}")
+
+
+          def send_telegram_media(file_path: Path, caption: str) -> None:
+              if not TG_BOT_TOKEN or not TG_CHAT_ID:
+                  print("[TG] Skipped media: TG_BOT_TOKEN or TG_CHAT_ID secret is empty.")
+                  return
+              ext = file_path.suffix.lower()
+              cap = caption[:1000]
+              try:
+                  if ext in (".mp4", ".mov", ".webm", ".avi"):
+                      send_path = file_path
+                      # Compress/convert to lightweight MP4 for Telegram if >42MB or non-mp4
+                      if ext != ".mp4" or file_path.stat().st_size > 42 * 1024 * 1024:
+                          import subprocess
+                          tmp_mp4 = file_path.parent / "tg_preview.mp4"
+                          subprocess.run(
+                              [FFMPEG_BIN, "-y", "-i", str(file_path), "-vf", "scale='min(1280,iw)':-2", "-c:v", "libx264", "-preset", "veryfast", "-crf", "28", "-c:a", "aac", "-movflags", "+faststart", str(tmp_mp4)],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=180,
+                          )
+                          if tmp_mp4.exists() and tmp_mp4.stat().st_size < 49 * 1024 * 1024:
+                              send_path = tmp_mp4
+                      with open(send_path, "rb") as f:
+                          r = requests.post(
+                              f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendVideo",
+                              data={"chat_id": TG_CHAT_ID, "caption": cap, "parse_mode": "HTML", "supports_streaming": "true"},
+                              files={"video": (send_path.name, f, "video/mp4")},
+                              timeout=180,
+                          )
+                      if r.ok:
+                          print("[TG] Video + report sent to Telegram.")
+                          return
+                      print(f"[TG] sendVideo HTTP {r.status_code}: {r.text[:200]} — falling back to text")
+                  elif ext in (".jpg", ".jpeg", ".png", ".webp"):
+                      with open(file_path, "rb") as f:
+                          r = requests.post(
+                              f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendPhoto",
+                              data={"chat_id": TG_CHAT_ID, "caption": cap, "parse_mode": "HTML"},
+                              files={"photo": (file_path.name, f)},
+                              timeout=60,
+                          )
+                      if r.ok:
+                          print("[TG] Photo + report sent to Telegram.")
+                          return
+                  elif ext in (".mp3", ".wav", ".flac"):
+                      with open(file_path, "rb") as f:
+                          r = requests.post(
+                              f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendAudio",
+                              data={"chat_id": TG_CHAT_ID, "caption": cap, "parse_mode": "HTML"},
+                              files={"audio": (file_path.name, f)},
+                              timeout=90,
+                          )
+                      if r.ok:
+                          print("[TG] Audio + report sent to Telegram.")
+                          return
+              except Exception as exc:
+                  print(f"[WARN] Telegram media send failed ({exc}) — falling back to text")
+              send_telegram(caption)
+
+
+
+          def get_dhaka_greeting() -> str:
+              h = datetime.now(DHAKA_TZ).hour
+              if 5 <= h < 12:
+                  g = "শুভ সকাল"
+              elif 12 <= h < 17:
+                  g = "শুভ দুপুর"
+              elif 17 <= h < 22:
+                  g = "শুভ সন্ধ্যা"
+              else:
+                  g = "শুভ রাত্রি"
+              return f"হ্যালো মনজুরুল ভাই, {g}"
+
+
+          def fmt_dhaka_now() -> str:
+              return datetime.now(DHAKA_TZ).strftime("%d %b %Y · %I:%M %p")
+
+
+          def record_session_proof_video() -> Optional[Path]:
+              """Records a short BrowserLeaks IP & fingerprint verification clip via Playwright and converts to H.264 MP4."""
+              import subprocess
+              vid_dir = Path("videos")
+              vid_dir.mkdir(parents=True, exist_ok=True)
+              webm_path: Optional[Path] = None
+              try:
+                  with sync_playwright() as pw:
+                      proxy_kw = {"proxy": ACTIVE_PROXY_CFG} if ACTIVE_PROXY_CFG.get("server") else {}
+                      browser = pw.chromium.launch(
+                          headless=os.getenv("HEADLESS", "true").lower() == "true",
+                          args=[
+                              "--no-sandbox",
+                              "--disable-webrtc",
+                              "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+                              "--disable-blink-features=AutomationControlled",
+                          ],
+                          **proxy_kw,
+                      )
+                      ctx = browser.new_context(
+                          viewport={"width": 1366, "height": 768},
+                          locale="en-US",
+                          ignore_https_errors=True,
+                          record_video_dir=str(vid_dir),
+                          record_video_size={"width": 1366, "height": 768},
+                      )
+                      page = ctx.new_page()
+                      try:
+                          page.goto("https://browserleaks.com/ip", wait_until="domcontentloaded", timeout=35000)
+                          page.wait_for_timeout(3500)
+                          page.evaluate("window.scrollBy(0, 450)")
+                          page.wait_for_timeout(1500)
+                      except Exception as nav_exc:
+                          print(f"[WARN] BrowserLeaks clip nav issue: {nav_exc}")
+                      v_obj = page.video
+                      ctx.close()
+                      browser.close()
+                      if v_obj:
+                          webm_path = Path(v_obj.path())
+              except Exception as exc:
+                  print(f"[WARN] Screen recording skipped: {exc}")
+                  return None
+
+              if not webm_path or not webm_path.exists():
+                  return None
+              mp4_path = webm_path.with_suffix(".mp4")
+              try:
+                  subprocess.run(
+                      [
+                          FFMPEG_BIN, "-y", "-loglevel", "error", "-i", str(webm_path),
+                          "-c:v", "libx264", "-preset", "veryfast", "-crf", "26",
+                          "-pix_fmt", "yuv420p", "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+                          "-r", "25", "-movflags", "+faststart", "-an", str(mp4_path),
+                      ],
+                      timeout=180,
+                      check=True,
+                  )
+                  if mp4_path.exists() and mp4_path.stat().st_size > 0:
+                      return mp4_path
+              except Exception as exc:
+                  print(f"[WARN] FFmpeg MP4 convert failed ({exc}) — using raw webm")
+              return webm_path
 
 
           def fb_url(path: str) -> str:
@@ -1507,11 +2622,39 @@ jobs:
                           break
                       time.sleep(1)
               elif mode == "wireguard":
+                  # Sanitize UTF-8 BOM, Windows CRLF, inline comments, quotes, empty PresharedKey, and DNS
+                  clean_lines = []
+                  normalized_cfg = cfg_text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+                  if "\n" not in normalized_cfg and "\\n" in normalized_cfg:
+                      normalized_cfg = normalized_cfg.replace("\\n", "\n")
+                  for raw_ln in normalized_cfg.splitlines():
+                      ln = raw_ln.split("#", 1)[0].strip()
+                      if not ln:
+                          continue
+                      low = ln.lower()
+                      if low.startswith("dns") and "=" in ln:
+                          continue
+                      if "=" in ln:
+                          k, v = ln.split("=", 1)
+                          k = k.strip()
+                          v = v.strip().strip('"').strip("'").replace("\u200b", "").strip()
+                          if not v:
+                              continue
+                          if k.lower() in ("privatekey", "publickey", "presharedkey"):
+                              v = "".join(v.split())
+                          ln = f"{k} = {v}"
+                      clean_lines.append(ln)
                   wg_conf = Path("/tmp/scs_vpn/scs0.conf")
-                  wg_conf.write_text(cfg_text + "\n", encoding="utf-8")
+                  wg_conf.write_text("\n".join(clean_lines) + "\n", encoding="utf-8")
+                  subprocess.run(["sudo", "mkdir", "-p", "/etc/wireguard"], check=True)
                   subprocess.run(["sudo", "cp", str(wg_conf), "/etc/wireguard/scs0.conf"], check=True)
                   subprocess.run(["sudo", "chmod", "600", "/etc/wireguard/scs0.conf"], check=True)
-                  subprocess.run(["sudo", "wg-quick", "up", "scs0"], check=True)
+                  wg_run = subprocess.run(["sudo", "wg-quick", "up", "scs0"], capture_output=True, text=True)
+                  if wg_run.returncode != 0:
+                      err_msg = f"WireGuard failed (code {wg_run.returncode}): {(wg_run.stderr or wg_run.stdout).strip()[:300]}"
+                      fb_patch("dashboardSettings/vpn/lastRun", {"mode": mode, "connected": False, "status": "failed", "error": err_msg, "updatedAt": datetime.now(DHAKA_TZ).isoformat()})
+                      send_telegram(f"🛑 <b>Stock Content Studio VPN Failed</b>\n{err_msg}")
+                      raise RuntimeError(err_msg)
                   time.sleep(3)
                   chk = subprocess.run(["ip", "addr", "show", "scs0"], capture_output=True, text=True)
                   tunnel_up = chk.returncode == 0
@@ -2629,10 +3772,11 @@ jobs:
       - name: 💰 Collect Live Earnings Report (Post-Upload)
         if: ${{ github.event.inputs.run_mode != 'vpn_test' }}
         continue-on-error: true
-        shell: bash
+        shell: pwsh
         env:
           SKIP_VPN_SETUP: "true"
-          FIREBASE_URL: ${{ secrets.FIREBASE_URL }}
+          VPN_ACTIVE: ${{ env.VPN_ACTIVE }}
+          FIREBASE_URL: ${{ secrets.FIREBASE_URL || 'https://stock-automation-99ed7-default-rtdb.firebaseio.com' }}
           FIREBASE_SECRET: ${{ secrets.FIREBASE_SECRET }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN || secrets.TELEGRAM_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID || secrets.TELEGRAM_CHAT_ID }}
@@ -2653,12 +3797,10 @@ jobs:
           VECTEEZY_GMAIL_USER: ${{ secrets.VECTEEZY_GMAIL_USER }}
           VECTEEZY_GMAIL_PASS: ${{ secrets.VECTEEZY_GMAIL_PASS }}
           CREDS_JSON: ${{ github.event.inputs.creds_json || toJson(github.event.client_payload.creds_json) || '' }}
-        run: python3 stock_earnings.py
+        run: python stock_earnings.py
 
       - name: 🔐 VPN disconnect
         if: always()
-        shell: bash
-        run: |
-          sudo pkill openvpn 2>/dev/null || true
-          sudo wg-quick down scs0 2>/dev/null || true
-          echo "VPN tunnel disconnected cleanly."
+        continue-on-error: true
+        shell: pwsh
+        run: if (Test-Path vpn.mjs) { node vpn.mjs disconnect }
