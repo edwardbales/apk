@@ -4393,9 +4393,55 @@ jobs:
           def fetch_freepik_earnings(client: FreepikClient) -> Dict[str, Any]:
               now = datetime.now(DHAKA_TZ)
               start_m = now.replace(day=1).strftime("%Y-%m-%d")
+              start_14 = (now - timedelta(days=13)).strftime("%Y-%m-%d")
               end_m = now.strftime("%Y-%m-%d")
-              stats = client._xhr("GET", f"/xhr/stats?format=daily&license=all&typeFile=all&dateStart={start_m}&dateEnd={end_m}")
-              totals = stats.get("meta", {}).get("totals", {})
+              stats = client._xhr("GET", f"/xhr/stats?format=daily&license=all&typeFile=all&dateStart={start_14}&dateEnd={end_m}")
+              totals = (stats.get("meta") or {}).get("totals") or {}
+
+              # Parse real daily earnings & downloads from Freepik /xhr/stats data
+              daily_series: Dict[str, float] = {}
+              month_rev = 0.0
+              month_dl = 0
+              raw_data = stats.get("data")
+              if isinstance(raw_data, list):
+                  for row in raw_data:
+                      if not isinstance(row, dict):
+                          continue
+                      d_raw = str(row.get("date") or row.get("day") or row.get("label") or "")[:10]
+                      rev = float(row.get("revenue") or row.get("earnings") or row.get("estimatedEarnings") or row.get("amount") or 0.0)
+                      dl = int(row.get("downloads") or row.get("totalDownloads") or row.get("sales") or 0)
+                      if len(d_raw) == 10 and d_raw[4] == "-":
+                          daily_series[d_raw] = round(daily_series.get(d_raw, 0.0) + rev, 2)
+                          if d_raw >= start_m:
+                              month_rev += rev
+                              month_dl += dl
+              elif isinstance(raw_data, dict):
+                  for d_key, val in raw_data.items():
+                      d_raw = str(d_key)[:10]
+                      if isinstance(val, dict):
+                          rev = float(val.get("revenue") or val.get("earnings") or val.get("estimatedEarnings") or val.get("amount") or 0.0)
+                          dl = int(val.get("downloads") or val.get("totalDownloads") or val.get("sales") or 0)
+                      else:
+                          rev = float(val or 0.0)
+                          dl = 0
+                      if len(d_raw) == 10 and d_raw[4] == "-":
+                          daily_series[d_raw] = round(daily_series.get(d_raw, 0.0) + rev, 2)
+                          if d_raw >= start_m:
+                              month_rev += rev
+                              month_dl += dl
+
+              # Fetch native per-content-type breakdown (vector, photo, psd, video)
+              by_ct: Dict[str, Dict[str, Any]] = {}
+              for fp_tf, ct_key in [("vector", "VECTOR"), ("photo", "PHOTO"), ("psd", "PSD"), ("video", "VIDEO")]:
+                  try:
+                      tf_res = client._xhr("GET", f"/xhr/stats?format=daily&license=all&typeFile={fp_tf}&dateStart={start_14}&dateEnd={end_m}")
+                      tf_tot = (tf_res.get("meta") or {}).get("totals") or {}
+                      tf_amt = round(float(tf_tot.get("revenue") or tf_tot.get("earnings") or 0.0), 2)
+                      tf_dl = int(tf_tot.get("totalDownloads") or tf_tot.get("downloads") or 0)
+                      if tf_amt > 0 or tf_dl > 0:
+                          by_ct[ct_key] = {"amount": tf_amt, "downloads": tf_dl}
+                  except Exception:
+                      pass
 
               # TaxCenter unpaid & paid invoices (HAR Payment.magnific.com [3], [4])
               unpaid_total = float(totals.get("balance", 0.0))
@@ -4418,11 +4464,18 @@ jobs:
               except Exception:
                   pass
 
+              tot_rev_meta = float(totals.get("revenue") or totals.get("earnings") or 0.0)
+              tot_dl_meta = int(totals.get("totalDownloads") or totals.get("downloads") or 0)
+              final_month = round(month_rev if month_rev > 0 else tot_rev_meta, 2)
+              final_dl = tot_dl_meta if tot_dl_meta > 0 else month_dl
+
               return {
                   "balance": round(unpaid_total, 2),
-                  "monthEarnings": round(float(totals.get("revenue", 0.0)), 2),
+                  "monthEarnings": final_month,
                   "totalEarnings": round(unpaid_total + sum(p["amount"] for p in payouts), 2),
-                  "downloads": int(totals.get("totalDownloads", 0)),
+                  "downloads": final_dl,
+                  "dailySeries": daily_series,
+                  "byContentType": by_ct,
                   "payouts": payouts,
                   "updatedAt": now.isoformat(),
               }
@@ -4477,17 +4530,23 @@ jobs:
               all_sales.sort(key=lambda x: str(x.get("time", "")), reverse=True)
               report["recentSales"] = all_sales[:40]
 
-              # 2. Build real daily graph (last 7 days + recent sale dates)
-              daily_map: Dict[str, Dict[str, float]] = defaultdict(lambda: {"adobe": 0.0, "shutterstock": 0.0, "pond5": 0.0})
+              # 2. Build real daily graph across ALL 5 platforms (last 7-14 days)
+              daily_map: Dict[str, Dict[str, float]] = defaultdict(
+                  lambda: {"adobe": 0.0, "shutterstock": 0.0, "pond5": 0.0, "freepik": 0.0, "vecteezy": 0.0}
+              )
               for d_off in range(6, -1, -1):
                   d_str = (now - timedelta(days=d_off)).strftime("%Y-%m-%d")
                   _ = daily_map[d_str]
               for s in all_sales:
                   d_str = s.get("date", "")
-                  if d_str in daily_map:
+                  if d_str:
                       plat = s.get("platform", "").lower()
-                      if plat in ("adobe", "shutterstock", "pond5"):
-                          daily_map[plat_key if (plat_key := d_str) else d_str][plat] += float(s.get("amount", 0.0))
+                      if plat in ("adobe", "shutterstock", "pond5", "freepik", "vecteezy"):
+                          daily_map[d_str][plat] += float(s.get("amount", 0.0))
+              # Merge Freepik native dailySeries from /xhr/stats
+              for d_str, amt in (report.get("freepik", {}).get("dailySeries") or {}).items():
+                  if len(d_str) == 10:
+                      daily_map[d_str]["freepik"] = round(daily_map[d_str]["freepik"] + float(amt or 0.0), 2)
 
               daily_list = []
               for d_str in sorted(daily_map.keys())[-14:]:
@@ -4502,6 +4561,8 @@ jobs:
                       "adobe": round(vals["adobe"], 2),
                       "shutterstock": round(vals["shutterstock"], 2),
                       "pond5": round(vals["pond5"], 2),
+                      "freepik": round(vals["freepik"], 2),
+                      "vecteezy": round(vals["vecteezy"], 2),
                   })
               report["daily"] = daily_list
 
@@ -4532,10 +4593,17 @@ jobs:
                   ct_totals["VIDEO"]["amount"] = round(ct_totals["VIDEO"]["amount"] + adobe_yr, 2)
                   ct_totals["VIDEO"]["downloads"] += adobe_dl
 
+              # Merge Freepik native per-content-type earnings & downloads
+              for fp_ct, fp_rec in (report.get("freepik", {}).get("byContentType") or {}).items():
+                  if fp_ct in ct_totals:
+                      ct_totals[fp_ct]["amount"] = round(ct_totals[fp_ct]["amount"] + float(fp_rec.get("amount", 0.0)), 2)
+                      ct_totals[fp_ct]["downloads"] += int(fp_rec.get("downloads", 0))
+
               # Merge Vecteezy native per-content-type earnings (HAR [337])
               for v_ct, v_rec in (report.get("vecteezy", {}).get("byContentType") or {}).items():
                   if v_ct in ct_totals:
                       ct_totals[v_ct]["amount"] = round(ct_totals[v_ct]["amount"] + float(v_rec.get("amount", 0.0)), 2)
+                      ct_totals[v_ct]["downloads"] += int(v_rec.get("downloads", v_rec.get("published", 0)))
               report["byContentType"] = ct_totals
 
               # 4. Merge real payout history
