@@ -43,7 +43,7 @@ on:
       headless:
         description: "Run headless? true/false"
         required: false
-        default: "true"
+        default: "false"
       force_run:
         description: "Skip random human delay? true/false"
         required: false
@@ -865,7 +865,16 @@ jobs:
           import mimetypes
           import os
           import re
+          import sys
           import tempfile
+
+          try:
+              if hasattr(sys.stdout, "reconfigure"):
+                  sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+              if hasattr(sys.stderr, "reconfigure"):
+                  sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+          except Exception:
+              pass
           import time
           import uuid
           from datetime import datetime, timezone, timedelta
@@ -1806,18 +1815,85 @@ jobs:
                   })
 
               def login(self) -> bool:
+                  if not self.email or not self.password:
+                      raise RuntimeError("FREEPIK_EMAIL or FREEPIK_PASSWORD secret is empty")
+                  is_headless = os.getenv("HEADLESS", "false").strip().lower() == "true"
                   with sync_playwright() as p:
-                      browser = p.chromium.launch(headless=True, args=["--disable-blink-features=AutomationControlled"], proxy=ACTIVE_PROXY_CFG if ACTIVE_PROXY_CFG else None)
-                      ctx = browser.new_context(viewport={"width": 1366, "height": 768})
+                      browser = p.chromium.launch(
+                          headless=is_headless,
+                          args=[
+                              "--no-sandbox",
+                              "--disable-blink-features=AutomationControlled",
+                              "--disable-webrtc",
+                          ],
+                          proxy=ACTIVE_PROXY_CFG if ACTIVE_PROXY_CFG else None,
+                      )
+                      ctx = browser.new_context(
+                          viewport={"width": 1366, "height": 768},
+                          locale="en-US",
+                          user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36",
+                      )
+                      ctx.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined});")
                       page = ctx.new_page()
-                      page.goto("https://www.magnific.com/log-in?client_id=magnific_contributor&lang=en", wait_until="domcontentloaded", timeout=60000)
-                      page.wait_for_selector("input[type='email'], input[name='email']", timeout=30000)
-                      page.fill("input[type='email'], input[name='email']", self.email)
-                      page.fill("input[type='password'], input[name='password']", self.password)
-                      page.click("button[type='submit']")
-                      page.wait_for_url("**/contributor.magnific.com/**", timeout=60000)
-                      for c in ctx.cookies():
-                          self.session.cookies.set(c["name"], c["value"], domain=c["domain"], path=c["path"])
+                      try:
+                          page.goto("https://contributor.magnific.com/login", wait_until="domcontentloaded", timeout=60000)
+                          page.wait_for_timeout(3500)
+                          # Dismiss cookie banner if present
+                          for csel in ("#onetrust-accept-btn-handler", "button:has-text('Accept all')", "button:has-text('Accept')", "button:has-text('Agree')"):
+                              try:
+                                  loc = page.locator(csel).first
+                                  if loc.is_visible(timeout=1500):
+                                      loc.click(timeout=3000)
+                                      page.wait_for_timeout(1000)
+                                      break
+                              except Exception:
+                                  pass
+                          # Click "Continue with email" / "Log in with email" if Freepik/Magnific shows social login chooser first
+                          email_sel = "input[type='email'], input[name='email'], input[name='username'], input[autocomplete='email']"
+                          if not page.locator(email_sel).first.is_visible(timeout=4000):
+                              for btn_sel in (
+                                  "button:has-text('Continue with email')",
+                                  "button:has-text('Log in with email')",
+                                  "button:has-text('Sign in with email')",
+                                  "a:has-text('Continue with email')",
+                                  "button:has-text('Email')",
+                              ):
+                                  try:
+                                      b = page.locator(btn_sel).first
+                                      if b.is_visible(timeout=2000):
+                                          b.click(timeout=5000)
+                                          page.wait_for_timeout(2000)
+                                          break
+                                  except Exception:
+                                      pass
+                          page.wait_for_selector(email_sel, timeout=45000)
+                          page.locator(email_sel).first.fill(self.email)
+                          # Handle 2-step login (email -> Continue -> password) as well as 1-step login
+                          pw_sel = "input[type='password'], input[name='password']"
+                          if not page.locator(pw_sel).first.is_visible(timeout=2500):
+                              for next_sel in ("button[type='submit']", "button:has-text('Continue')", "button:has-text('Next')"):
+                                  try:
+                                      nb = page.locator(next_sel).first
+                                      if nb.is_visible(timeout=2000):
+                                          nb.click(timeout=5000)
+                                          break
+                                  except Exception:
+                                      pass
+                              page.wait_for_selector(pw_sel, timeout=30000)
+                          page.locator(pw_sel).first.fill(self.password)
+                          page.locator("button[type='submit'], button:has-text('Log in'), button:has-text('Sign in')").first.click(timeout=10000)
+                          page.wait_for_url("**/contributor.magnific.com/**", timeout=60000)
+                          for c in ctx.cookies():
+                              self.session.cookies.set(c["name"], c["value"], domain=c["domain"], path=c["path"])
+                      except Exception as login_exc:
+                          shot = Path("freepik-login-error.png")
+                          try:
+                              page.screenshot(path=str(shot), full_page=True)
+                              send_telegram_media(shot, f"⚠️ <b>Freepik Login Debug</b>\nURL: <code>{page.url}</code>\nError: <code>{html.escape(str(login_exc)[:220])}</code>")
+                          except Exception:
+                              pass
+                          browser.close()
+                          raise
                       browser.close()
 
                   r = self.session.get(f"{self.BASE}/xhr/user", timeout=20)
@@ -2207,6 +2283,8 @@ jobs:
         shell: pwsh
         env:
           SKIP_VPN_SETUP: "true"
+          PYTHONIOENCODING: "utf-8"
+          PYTHONUTF8: "1"
           VPN_ACTIVE: ${{ env.VPN_ACTIVE }}
           VPN_TYPE: ${{ env.VPN_TYPE }}
           VPN_PROFILE_NAME: ${{ env.VPN_PROFILE_NAME }}
@@ -2243,7 +2321,7 @@ jobs:
           CREDS_JSON: ${{ github.event.inputs.creds_json || toJson(github.event.client_payload.creds_json) || '' }}
           CONTENT_FILTER: ${{ github.event.inputs.content_filter || github.event.client_payload.content_filter || '' }}
           MAX_FILES_PER_RUN: ${{ github.event.inputs.max_files || github.event.client_payload.max_files || '5' }}
-          HEADLESS: ${{ github.event.inputs.headless || 'true' }}
+          HEADLESS: ${{ github.event.inputs.headless || 'false' }}
           UA_GROUP: ${{ github.event.inputs.ua_group || 'random' }}
           RUN_MODE: ${{ github.event.inputs.run_mode || 'automation' }}
           FORCE_RUN: ${{ github.event.inputs.force_run || 'false' }}
@@ -2270,7 +2348,16 @@ jobs:
           import mimetypes
           import os
           import re
+          import sys
           import tempfile
+
+          try:
+              if hasattr(sys.stdout, "reconfigure"):
+                  sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+              if hasattr(sys.stderr, "reconfigure"):
+                  sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+          except Exception:
+              pass
           import time
           import uuid
           from datetime import datetime, timezone, timedelta
@@ -3211,18 +3298,85 @@ jobs:
                   })
 
               def login(self) -> bool:
+                  if not self.email or not self.password:
+                      raise RuntimeError("FREEPIK_EMAIL or FREEPIK_PASSWORD secret is empty")
+                  is_headless = os.getenv("HEADLESS", "false").strip().lower() == "true"
                   with sync_playwright() as p:
-                      browser = p.chromium.launch(headless=True, args=["--disable-blink-features=AutomationControlled"], proxy=ACTIVE_PROXY_CFG if ACTIVE_PROXY_CFG else None)
-                      ctx = browser.new_context(viewport={"width": 1366, "height": 768})
+                      browser = p.chromium.launch(
+                          headless=is_headless,
+                          args=[
+                              "--no-sandbox",
+                              "--disable-blink-features=AutomationControlled",
+                              "--disable-webrtc",
+                          ],
+                          proxy=ACTIVE_PROXY_CFG if ACTIVE_PROXY_CFG else None,
+                      )
+                      ctx = browser.new_context(
+                          viewport={"width": 1366, "height": 768},
+                          locale="en-US",
+                          user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36",
+                      )
+                      ctx.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined});")
                       page = ctx.new_page()
-                      page.goto("https://www.magnific.com/log-in?client_id=magnific_contributor&lang=en", wait_until="domcontentloaded", timeout=60000)
-                      page.wait_for_selector("input[type='email'], input[name='email']", timeout=30000)
-                      page.fill("input[type='email'], input[name='email']", self.email)
-                      page.fill("input[type='password'], input[name='password']", self.password)
-                      page.click("button[type='submit']")
-                      page.wait_for_url("**/contributor.magnific.com/**", timeout=60000)
-                      for c in ctx.cookies():
-                          self.session.cookies.set(c["name"], c["value"], domain=c["domain"], path=c["path"])
+                      try:
+                          page.goto("https://contributor.magnific.com/login", wait_until="domcontentloaded", timeout=60000)
+                          page.wait_for_timeout(3500)
+                          # Dismiss cookie banner if present
+                          for csel in ("#onetrust-accept-btn-handler", "button:has-text('Accept all')", "button:has-text('Accept')", "button:has-text('Agree')"):
+                              try:
+                                  loc = page.locator(csel).first
+                                  if loc.is_visible(timeout=1500):
+                                      loc.click(timeout=3000)
+                                      page.wait_for_timeout(1000)
+                                      break
+                              except Exception:
+                                  pass
+                          # Click "Continue with email" / "Log in with email" if Freepik/Magnific shows social login chooser first
+                          email_sel = "input[type='email'], input[name='email'], input[name='username'], input[autocomplete='email']"
+                          if not page.locator(email_sel).first.is_visible(timeout=4000):
+                              for btn_sel in (
+                                  "button:has-text('Continue with email')",
+                                  "button:has-text('Log in with email')",
+                                  "button:has-text('Sign in with email')",
+                                  "a:has-text('Continue with email')",
+                                  "button:has-text('Email')",
+                              ):
+                                  try:
+                                      b = page.locator(btn_sel).first
+                                      if b.is_visible(timeout=2000):
+                                          b.click(timeout=5000)
+                                          page.wait_for_timeout(2000)
+                                          break
+                                  except Exception:
+                                      pass
+                          page.wait_for_selector(email_sel, timeout=45000)
+                          page.locator(email_sel).first.fill(self.email)
+                          # Handle 2-step login (email -> Continue -> password) as well as 1-step login
+                          pw_sel = "input[type='password'], input[name='password']"
+                          if not page.locator(pw_sel).first.is_visible(timeout=2500):
+                              for next_sel in ("button[type='submit']", "button:has-text('Continue')", "button:has-text('Next')"):
+                                  try:
+                                      nb = page.locator(next_sel).first
+                                      if nb.is_visible(timeout=2000):
+                                          nb.click(timeout=5000)
+                                          break
+                                  except Exception:
+                                      pass
+                              page.wait_for_selector(pw_sel, timeout=30000)
+                          page.locator(pw_sel).first.fill(self.password)
+                          page.locator("button[type='submit'], button:has-text('Log in'), button:has-text('Sign in')").first.click(timeout=10000)
+                          page.wait_for_url("**/contributor.magnific.com/**", timeout=60000)
+                          for c in ctx.cookies():
+                              self.session.cookies.set(c["name"], c["value"], domain=c["domain"], path=c["path"])
+                      except Exception as login_exc:
+                          shot = Path("freepik-login-error.png")
+                          try:
+                              page.screenshot(path=str(shot), full_page=True)
+                              send_telegram_media(shot, f"⚠️ <b>Freepik Login Debug</b>\nURL: <code>{page.url}</code>\nError: <code>{html.escape(str(login_exc)[:220])}</code>")
+                          except Exception:
+                              pass
+                          browser.close()
+                          raise
                       browser.close()
 
                   r = self.session.get(f"{self.BASE}/xhr/user", timeout=20)
@@ -3793,6 +3947,8 @@ jobs:
         shell: pwsh
         env:
           SKIP_VPN_SETUP: "true"
+          PYTHONIOENCODING: "utf-8"
+          PYTHONUTF8: "1"
           VPN_ACTIVE: ${{ env.VPN_ACTIVE }}
           FIREBASE_URL: ${{ secrets.FIREBASE_URL || 'https://stock-automation-99ed7-default-rtdb.firebaseio.com' }}
           FIREBASE_SECRET: ${{ secrets.FIREBASE_SECRET }}
