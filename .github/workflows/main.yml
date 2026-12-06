@@ -36,6 +36,18 @@ on:
         description: "Optional contentType filter (PHOTO, VECTOR, PSD, VIDEO, MOTION, AUDIO)"
         required: false
         default: ""
+      site_filter:
+        description: "Run only 1 specific site (or 'all' for all sites)"
+        required: false
+        type: choice
+        default: all
+        options:
+          - all
+          - adobe
+          - shutterstock
+          - pond5
+          - freepik
+          - vecteezy
       max_files:
         description: "Max files per daily run (default 5)"
         required: false
@@ -1067,6 +1079,7 @@ jobs:
           TG_CHAT_ID = (os.getenv("TG_CHAT_ID") or os.getenv("TELEGRAM_CHAT_ID") or "").strip()
           FFMPEG_BIN = (os.getenv("FFMPEG_PATH") or "ffmpeg").strip()
           CONTENT_FILTER = os.getenv("CONTENT_FILTER", "").strip().lower()
+          SITE_FILTER = os.getenv("SITE_FILTER", "all").strip().lower() or "all"
           ACTIVE_PROXY_CFG: Dict[str, str] = {}
           MAX_FILES_PER_RUN = int(os.getenv("MAX_FILES_PER_RUN", "5") or "5")
           ALL_SITES = ["adobe", "shutterstock", "pond5", "freepik"]  # Vecteezy paused until upload HAR is provided
@@ -3509,6 +3522,10 @@ jobs:
                           continue
                       if CONTENT_FILTER and CONTENT_FILTER not in str(item.get("contentType", "")).lower():
                           continue
+                      if SITE_FILTER != "all":
+                          item_targets = [str(t).lower() for t in (item.get("targets") or [])]
+                          if SITE_FILTER not in item_targets:
+                              continue
                       if not is_due_now(item):
                           continue
                       items_to_process.append((qname, item_id, item))
@@ -3651,6 +3668,8 @@ jobs:
 
                       for site in targets:
                           if site not in ("adobe", "shutterstock", "pond5", "freepik", "vecteezy"):
+                              continue
+                          if SITE_FILTER != "all" and site != SITE_FILTER:
                               continue
                           if isinstance(site_results.get(site), dict) and site_results[site].get("status") == "submitted":
                               print(f"  [SKIP] {site}: already submitted earlier (Smart Partial Retry)")
@@ -3776,6 +3795,7 @@ jobs:
           R2_AUTH_TOKEN: ${{ secrets.R2_AUTH_TOKEN }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN || secrets.TELEGRAM_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID || secrets.TELEGRAM_CHAT_ID }}
+          SITE_FILTER: ${{ github.event.inputs.site_filter || 'all' }}
           ADOBE_EMAIL: ${{ secrets.ADOBE_EMAIL }}
           ADOBE_PASSWORD: ${{ secrets.ADOBE_PASSWORD }}
           ADOBE_GMAIL_USER: ${{ secrets.ADOBE_GMAIL_USER }}
@@ -3861,6 +3881,7 @@ jobs:
           TG_CHAT_ID = (os.getenv("TG_CHAT_ID") or os.getenv("TELEGRAM_CHAT_ID") or "").strip()
           FFMPEG_BIN = (os.getenv("FFMPEG_PATH") or "ffmpeg").strip()
           CONTENT_FILTER = os.getenv("CONTENT_FILTER", "").strip().lower()
+          SITE_FILTER = os.getenv("SITE_FILTER", "all").strip().lower() or "all"
           ACTIVE_PROXY_CFG: Dict[str, str] = {}
           MAX_FILES_PER_RUN = int(os.getenv("MAX_FILES_PER_RUN", "5") or "5")
           ALL_SITES = ["adobe", "shutterstock", "pond5", "freepik"]  # Vecteezy paused until upload HAR is provided
@@ -6303,6 +6324,10 @@ jobs:
                           continue
                       if CONTENT_FILTER and CONTENT_FILTER not in str(item.get("contentType", "")).lower():
                           continue
+                      if SITE_FILTER != "all":
+                          item_targets = [str(t).lower() for t in (item.get("targets") or [])]
+                          if SITE_FILTER not in item_targets:
+                              continue
                       if not is_due_now(item):
                           continue
                       items_to_process.append((qname, item_id, item))
@@ -6445,6 +6470,8 @@ jobs:
 
                       for site in targets:
                           if site not in ("adobe", "shutterstock", "pond5", "freepik", "vecteezy"):
+                              continue
+                          if SITE_FILTER != "all" and site != SITE_FILTER:
                               continue
                           if isinstance(site_results.get(site), dict) and site_results[site].get("status") == "submitted":
                               print(f"  [SKIP] {site}: already submitted earlier (Smart Partial Retry)")
@@ -7271,6 +7298,9 @@ jobs:
                   f"👋 {_greet}! | 🕒 {now.strftime('%d %b, %I:%M %p')} (ঢাকা)",
                   "",
               ]
+              site_filter = os.getenv("SITE_FILTER", "all").strip().lower() or "all"
+              if site_filter != "all":
+                  print(f"[FILTER] Running earnings sync ONLY for: {site_filter}")
               sess_cache_all = (fb_get("sessionCache") or {}) if ENABLE_SESSION_CACHE else {}
               def _has_saved_session(site_key: str) -> bool:
                   rec = sess_cache_all.get(site_key) if isinstance(sess_cache_all, dict) else None
@@ -7278,7 +7308,7 @@ jobs:
 
               adobe_email = creds.get("adobe_email") or os.getenv("ADOBE_EMAIL", "")
               adobe_pass = creds.get("adobe_password") or os.getenv("ADOBE_PASSWORD", "")
-              if (adobe_email and adobe_pass) or _has_saved_session("adobe"):
+              if site_filter in ("all", "adobe") and ((adobe_email and adobe_pass) or _has_saved_session("adobe")):
                   try:
                       c = AdobeStockClient(
                           adobe_email,
@@ -7295,7 +7325,7 @@ jobs:
 
               ss_user = creds.get("shutterstock_user") or os.getenv("SHUTTERSTOCK_USER", "")
               ss_pass = creds.get("shutterstock_password") or os.getenv("SHUTTERSTOCK_PASSWORD", "")
-              if (ss_user and ss_pass) or _has_saved_session("shutterstock"):
+              if site_filter in ("all", "shutterstock") and ((ss_user and ss_pass) or _has_saved_session("shutterstock")):
                   try:
                       c = ShutterstockClient(ss_user, ss_pass)
                       if c.login():
@@ -7307,7 +7337,7 @@ jobs:
 
               p5_user = creds.get("pond5_user") or os.getenv("POND5_USER", "")
               p5_pass = creds.get("pond5_password") or os.getenv("POND5_PASSWORD", "")
-              if (p5_user and p5_pass) or _has_saved_session("pond5"):
+              if site_filter in ("all", "pond5") and ((p5_user and p5_pass) or _has_saved_session("pond5")):
                   try:
                       c = Pond5Client(p5_user, p5_pass)
                       if c.login():
@@ -7319,7 +7349,7 @@ jobs:
 
               fp_email = creds.get("freepik_email") or os.getenv("FREEPIK_EMAIL", "")
               fp_pass = creds.get("freepik_password") or os.getenv("FREEPIK_PASSWORD", "")
-              if (fp_email and fp_pass) or _has_saved_session("freepik"):
+              if site_filter in ("all", "freepik") and ((fp_email and fp_pass) or _has_saved_session("freepik")):
                   try:
                       c = FreepikClient(fp_email, fp_pass)
                       if c.login():
@@ -7331,7 +7361,7 @@ jobs:
 
               vz_email = creds.get("vecteezy_email") or os.getenv("VECTEEZY_EMAIL", "")
               vz_pass = creds.get("vecteezy_password") or os.getenv("VECTEEZY_PASSWORD", "")
-              if (vz_email and vz_pass) or _has_saved_session("vecteezy"):
+              if site_filter in ("all", "vecteezy") and ((vz_email and vz_pass) or _has_saved_session("vecteezy")):
                   try:
                       c = VecteezyClient(
                           vz_email,
@@ -7387,6 +7417,7 @@ jobs:
           FIREBASE_SECRET: ${{ secrets.FIREBASE_SECRET }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN || secrets.TELEGRAM_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID || secrets.TELEGRAM_CHAT_ID }}
+          SITE_FILTER: ${{ github.event.inputs.site_filter || 'all' }}
           ADOBE_EMAIL: ${{ secrets.ADOBE_EMAIL }}
           ADOBE_PASSWORD: ${{ secrets.ADOBE_PASSWORD }}
           ADOBE_GMAIL_USER: ${{ secrets.ADOBE_GMAIL_USER }}
