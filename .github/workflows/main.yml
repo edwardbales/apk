@@ -2537,13 +2537,14 @@ jobs:
                           except Exception:
                               pass
                       page = ctx.new_page()
-                      page.goto(f"{self.BASE}/", wait_until="domcontentloaded", timeout=60000)
-                      page.wait_for_timeout(3500)
+                      page.goto(f"{self.BASE}/index.php?page=my_uploads", wait_until="domcontentloaded", timeout=60000)
+                      page.wait_for_timeout(4000)
                       # Check if Pond5 is already logged in via browser fetch (avoids false "expired" on Cloudflare TLS)
                       already_in = False
                       try:
-                          bal_txt = page.evaluate("async () => { const r = await fetch('/ajax/user/balance', {credentials:'include'}); return await r.text(); }")
-                          if bal_txt and bal_txt.strip().startswith("{") and '"info"' in bal_txt:
+                          bal_txt = page.evaluate("async () => { const r = await fetch('/ajax/user/balance', {credentials:'include', headers:{'X-Requested-With':'XMLHttpRequest'}}); return await r.text(); }")
+                          print(f"[POND5-DEBUG] url={page.url} bal_len={len(bal_txt or '')} head={str(bal_txt or '')[:140]}")
+                          if bal_txt and bal_txt.strip().startswith("{") and any(k in bal_txt for k in ('"info"', '"balance"', '"total"', '"userId"')):
                               already_in = True
                               print("[OK] Pond5 resumed inside Playwright browser session!")
                               # Pre-fetch earnings JSONs via browser in case raw requests gets Cloudflare-blocked later
@@ -5330,13 +5331,14 @@ jobs:
                           except Exception:
                               pass
                       page = ctx.new_page()
-                      page.goto(f"{self.BASE}/", wait_until="domcontentloaded", timeout=60000)
-                      page.wait_for_timeout(3500)
+                      page.goto(f"{self.BASE}/index.php?page=my_uploads", wait_until="domcontentloaded", timeout=60000)
+                      page.wait_for_timeout(4000)
                       # Check if Pond5 is already logged in via browser fetch (avoids false "expired" on Cloudflare TLS)
                       already_in = False
                       try:
-                          bal_txt = page.evaluate("async () => { const r = await fetch('/ajax/user/balance', {credentials:'include'}); return await r.text(); }")
-                          if bal_txt and bal_txt.strip().startswith("{") and '"info"' in bal_txt:
+                          bal_txt = page.evaluate("async () => { const r = await fetch('/ajax/user/balance', {credentials:'include', headers:{'X-Requested-With':'XMLHttpRequest'}}); return await r.text(); }")
+                          print(f"[POND5-DEBUG] url={page.url} bal_len={len(bal_txt or '')} head={str(bal_txt or '')[:140]}")
+                          if bal_txt and bal_txt.strip().startswith("{") and any(k in bal_txt for k in ('"info"', '"balance"', '"total"', '"userId"')):
                               already_in = True
                               print("[OK] Pond5 resumed inside Playwright browser session!")
                               # Pre-fetch earnings JSONs via browser in case raw requests gets Cloudflare-blocked later
@@ -6669,6 +6671,28 @@ jobs:
               except Exception:
                   pass
 
+              ad_daily_series: Dict[str, float] = {}
+              try:
+                  raw_days = (
+                      (ins.get("sales") or {}).get("earnings", {}).get("daily")
+                      or (ins.get("sales") or {}).get("daily")
+                      or ins.get("daily")
+                      or ins.get("data")
+                      or []
+                  )
+                  if isinstance(raw_days, list):
+                      for dr in raw_days:
+                          if not isinstance(dr, dict):
+                              continue
+                          ds = str(dr.get("date") or dr.get("day") or dr.get("timestamp") or "")[:10]
+                          av = dr.get("amount") if dr.get("amount") is not None else (dr.get("earnings") or dr.get("royalty") or 0.0)
+                          if isinstance(av, dict):
+                              av = av.get("amount", 0.0)
+                          if len(ds) == 10:
+                              ad_daily_series[ds] = round(ad_daily_series.get(ds, 0.0) + float(av or 0.0), 2)
+              except Exception:
+                  pass
+
               ad_payouts = []
               try:
                   raw_po = ins.get("payouts") or ins.get("payoutHistory") or []
@@ -6707,6 +6731,7 @@ jobs:
                   "rejectedCount": rejected_count,
                   "byContentType": ad_by_ct,
                   "recentSales": ad_recent,
+                  "dailySeries": ad_daily_series,
                   "payouts": ad_payouts,
                   "portfolioStatus": {"approved": ad_approved_cnt, "pending": ad_pending_cnt, "rejected": ad_rejected_cnt, "items": (ad_pending_items + ad_rejected_items + ad_approved_items)[:30]},
                   "updatedAt": now.isoformat(),
@@ -7097,12 +7122,16 @@ jobs:
                   d_str = s.get("date", "")
                   if d_str:
                       plat = s.get("platform", "").lower()
-                      if plat in ("adobe", "shutterstock", "pond5", "freepik", "vecteezy"):
-                          daily_map[d_str][plat] += float(s.get("amount", 0.0))
+                      pkey = "adobe" if "adobe" in plat else ("shutterstock" if "shutterstock" in plat else ("pond5" if "pond5" in plat else ("freepik" if "freepik" in plat else ("vecteezy" if "vecteezy" in plat else ""))))
+                      if pkey:
+                          daily_map[d_str][pkey] = round(daily_map[d_str][pkey] + float(s.get("amount", 0.0)), 2)
               # Merge Freepik native dailySeries from /xhr/stats
               for d_str, amt in (report.get("freepik", {}).get("dailySeries") or {}).items():
                   if len(d_str) == 10:
                       daily_map[d_str]["freepik"] = round(daily_map[d_str]["freepik"] + float(amt or 0.0), 2)
+              for d_str, amt in (report.get("adobe", {}).get("dailySeries") or {}).items():
+                  if len(d_str) == 10:
+                      daily_map[d_str]["adobe"] = round(daily_map[d_str]["adobe"] + float(amt or 0.0), 2)
 
               daily_list = []
               for d_str in sorted(daily_map.keys())[-14:]:
