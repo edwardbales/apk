@@ -1076,6 +1076,7 @@ jobs:
                   r = requests.post(
                       f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage",
                       json={"chat_id": TG_CHAT_ID, "text": text[:4000], "parse_mode": "HTML"},
+                      proxies={"http": None, "https": None},
                       timeout=20,
                   )
                   if not r.ok:
@@ -1110,6 +1111,7 @@ jobs:
                               f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendVideo",
                               data={"chat_id": TG_CHAT_ID, "caption": cap, "parse_mode": "HTML", "supports_streaming": "true"},
                               files={"video": (send_path.name, f, "video/mp4")},
+                              proxies={"http": None, "https": None},
                               timeout=180,
                           )
                       if r.ok:
@@ -1122,6 +1124,7 @@ jobs:
                               f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendPhoto",
                               data={"chat_id": TG_CHAT_ID, "caption": cap, "parse_mode": "HTML"},
                               files={"photo": (file_path.name, f)},
+                              proxies={"http": None, "https": None},
                               timeout=60,
                           )
                       if r.ok:
@@ -1133,6 +1136,7 @@ jobs:
                               f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendAudio",
                               data={"chat_id": TG_CHAT_ID, "caption": cap, "parse_mode": "HTML"},
                               files={"audio": (file_path.name, f)},
+                              proxies={"http": None, "https": None},
                               timeout=90,
                           )
                       if r.ok:
@@ -1279,6 +1283,8 @@ jobs:
 
 
           def create_antidetect_context(pw: Any, record_video_dir: Optional[str] = None) -> Tuple[Any, Any]:
+              if not ACTIVE_PROXY_CFG.get("server") and (os.getenv("VPN_TYPE", "").lower() == "proxy" or os.getenv("VPN_KEEP_PROXY", "").lower() in ("1", "true")):
+                  load_active_proxy_from_firebase()
               fp = get_run_fingerprint()
               vp = fp["vp"]
               is_headless = os.getenv("HEADLESS", "false").strip().lower() == "true"
@@ -1694,8 +1700,10 @@ jobs:
                           proxy_url = f"{scheme}://{quote(p_user, safe='')}:{quote(p_pass, safe='')}@{rest}"
                       else:
                           proxy_url = raw_srv
-                      os.environ["HTTP_PROXY"] = proxy_url
-                      os.environ["HTTPS_PROXY"] = proxy_url
+                      # Do NOT set global HTTP_PROXY/HTTPS_PROXY here so Telegram & Firebase never fail with proxy SSL EOF;
+                      # Playwright browser launches with proxy=ACTIVE_PROXY_CFG directly.
+                      os.environ.pop("HTTP_PROXY", None)
+                      os.environ.pop("HTTPS_PROXY", None)
                       print(f"[PROXY] Active proxy loaded: {raw_srv} (mode={mode}, auth={'yes' if p_user else 'no'})")
               except Exception as px_exc:
                   print(f"[WARN] Could not load proxy config: {px_exc}")
@@ -3119,6 +3127,7 @@ jobs:
                       msg = "STRICT VPN GUARD: VPN_ACTIVE is not 1 — aborting so real IP is never used."
                       send_telegram(f"🛑 <b>Stock Content Studio Blocked</b>\n{msg}")
                       raise RuntimeError(msg)
+                  load_active_proxy_from_firebase()
                   vpn_res = {
                       "mode": os.getenv("VPN_TYPE", "vpn"),
                       "ip": os.getenv("VPN_PUBLIC_IP", "active"),
@@ -3547,6 +3556,7 @@ jobs:
                   r = requests.post(
                       f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage",
                       json={"chat_id": TG_CHAT_ID, "text": text[:4000], "parse_mode": "HTML"},
+                      proxies={"http": None, "https": None},
                       timeout=20,
                   )
                   if not r.ok:
@@ -3581,6 +3591,7 @@ jobs:
                               f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendVideo",
                               data={"chat_id": TG_CHAT_ID, "caption": cap, "parse_mode": "HTML", "supports_streaming": "true"},
                               files={"video": (send_path.name, f, "video/mp4")},
+                              proxies={"http": None, "https": None},
                               timeout=180,
                           )
                       if r.ok:
@@ -3593,6 +3604,7 @@ jobs:
                               f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendPhoto",
                               data={"chat_id": TG_CHAT_ID, "caption": cap, "parse_mode": "HTML"},
                               files={"photo": (file_path.name, f)},
+                              proxies={"http": None, "https": None},
                               timeout=60,
                           )
                       if r.ok:
@@ -3604,6 +3616,7 @@ jobs:
                               f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendAudio",
                               data={"chat_id": TG_CHAT_ID, "caption": cap, "parse_mode": "HTML"},
                               files={"audio": (file_path.name, f)},
+                              proxies={"http": None, "https": None},
                               timeout=90,
                           )
                       if r.ok:
@@ -3750,6 +3763,8 @@ jobs:
 
 
           def create_antidetect_context(pw: Any, record_video_dir: Optional[str] = None) -> Tuple[Any, Any]:
+              if not ACTIVE_PROXY_CFG.get("server") and (os.getenv("VPN_TYPE", "").lower() == "proxy" or os.getenv("VPN_KEEP_PROXY", "").lower() in ("1", "true")):
+                  load_active_proxy_from_firebase()
               fp = get_run_fingerprint()
               vp = fp["vp"]
               is_headless = os.getenv("HEADLESS", "false").strip().lower() == "true"
@@ -4165,8 +4180,10 @@ jobs:
                           proxy_url = f"{scheme}://{quote(p_user, safe='')}:{quote(p_pass, safe='')}@{rest}"
                       else:
                           proxy_url = raw_srv
-                      os.environ["HTTP_PROXY"] = proxy_url
-                      os.environ["HTTPS_PROXY"] = proxy_url
+                      # Do NOT set global HTTP_PROXY/HTTPS_PROXY here so Telegram & Firebase never fail with proxy SSL EOF;
+                      # Playwright browser launches with proxy=ACTIVE_PROXY_CFG directly.
+                      os.environ.pop("HTTP_PROXY", None)
+                      os.environ.pop("HTTPS_PROXY", None)
                       print(f"[PROXY] Active proxy loaded: {raw_srv} (mode={mode}, auth={'yes' if p_user else 'no'})")
               except Exception as px_exc:
                   print(f"[WARN] Could not load proxy config: {px_exc}")
@@ -5590,6 +5607,7 @@ jobs:
                       msg = "STRICT VPN GUARD: VPN_ACTIVE is not 1 — aborting so real IP is never used."
                       send_telegram(f"🛑 <b>Stock Content Studio Blocked</b>\n{msg}")
                       raise RuntimeError(msg)
+                  load_active_proxy_from_firebase()
                   vpn_res = {
                       "mode": os.getenv("VPN_TYPE", "vpn"),
                       "ip": os.getenv("VPN_PUBLIC_IP", "active"),
