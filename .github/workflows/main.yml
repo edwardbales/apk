@@ -1705,7 +1705,7 @@ jobs:
                       buf.extend(chunk)
                   return bytes(buf)
 
-              def _socks5_connect(target_host: str, target_port: int) -> socket.socket:
+              def _socks5_open_once(addr_payload: bytes) -> Tuple[Optional[socket.socket], int]:
                   s = socket.create_connection((socks_host, socks_port), timeout=25)
                   s.settimeout(25)
                   if username:
@@ -1724,12 +1724,12 @@ jobs:
                       if astatus != 0:
                           s.close()
                           raise ConnectionError("SOCKS5 username/password authentication failed")
-                  hb = target_host.encode("utf-8")
-                  s.sendall(b"\x05\x01\x00\x03" + bytes([len(hb)]) + hb + struct.pack("!H", target_port))
+                  s.sendall(b"\x05\x01\x00" + addr_payload)
                   hdr = _recv_exact(s, 4)
-                  if hdr[1] != 0:
+                  rep = hdr[1]
+                  if rep != 0:
                       s.close()
-                      raise ConnectionError(f"SOCKS5 CONNECT failed (code={hdr[1]})")
+                      return None, rep
                   atyp = hdr[3]
                   if atyp == 1:
                       _recv_exact(s, 4)
@@ -1740,7 +1740,35 @@ jobs:
                       _recv_exact(s, 16)
                   _recv_exact(s, 2)
                   s.settimeout(None)
-                  return s
+                  return s, 0
+
+              def _socks5_connect(target_host: str, target_port: int) -> socket.socket:
+                  port_bytes = struct.pack("!H", target_port)
+                  # 1. Try IPv4 directly if target_host is already an IPv4 literal
+                  try:
+                      ip_bytes = socket.inet_aton(target_host)
+                      s, rep = _socks5_open_once(b"\x01" + ip_bytes + port_bytes)
+                      if s is not None:
+                          return s
+                      raise ConnectionError(f"SOCKS5 CONNECT failed for {target_host}:{target_port} (ipv4 code={rep})")
+                  except OSError:
+                      pass
+                  # 2. Try domain ATYP=0x03 first; if proxy returns code!=0 (e.g. code=4 Host unreachable / no remote DNS), fallback to resolved IPv4 ATYP=0x01
+                  hb = target_host.encode("utf-8")
+                  s, rep3 = _socks5_open_once(b"\x03" + bytes([len(hb)]) + hb + port_bytes)
+                  if s is not None:
+                      return s
+                  try:
+                      resolved_ip = socket.gethostbyname(target_host)
+                      ip_bytes = socket.inet_aton(resolved_ip)
+                      s2, rep1 = _socks5_open_once(b"\x01" + ip_bytes + port_bytes)
+                      if s2 is not None:
+                          return s2
+                      raise ConnectionError(f"SOCKS5 CONNECT failed for {target_host}:{target_port} (domain code={rep3}, ipv4={resolved_ip} code={rep1})")
+                  except ConnectionError:
+                      raise
+                  except Exception as dns_exc:
+                      raise ConnectionError(f"SOCKS5 CONNECT failed for {target_host}:{target_port} (domain code={rep3}, dns={dns_exc})")
 
               def _relay(a: socket.socket, b: socket.socket) -> None:
                   try:
@@ -4364,7 +4392,7 @@ jobs:
                       buf.extend(chunk)
                   return bytes(buf)
 
-              def _socks5_connect(target_host: str, target_port: int) -> socket.socket:
+              def _socks5_open_once(addr_payload: bytes) -> Tuple[Optional[socket.socket], int]:
                   s = socket.create_connection((socks_host, socks_port), timeout=25)
                   s.settimeout(25)
                   if username:
@@ -4383,12 +4411,12 @@ jobs:
                       if astatus != 0:
                           s.close()
                           raise ConnectionError("SOCKS5 username/password authentication failed")
-                  hb = target_host.encode("utf-8")
-                  s.sendall(b"\x05\x01\x00\x03" + bytes([len(hb)]) + hb + struct.pack("!H", target_port))
+                  s.sendall(b"\x05\x01\x00" + addr_payload)
                   hdr = _recv_exact(s, 4)
-                  if hdr[1] != 0:
+                  rep = hdr[1]
+                  if rep != 0:
                       s.close()
-                      raise ConnectionError(f"SOCKS5 CONNECT failed (code={hdr[1]})")
+                      return None, rep
                   atyp = hdr[3]
                   if atyp == 1:
                       _recv_exact(s, 4)
@@ -4399,7 +4427,35 @@ jobs:
                       _recv_exact(s, 16)
                   _recv_exact(s, 2)
                   s.settimeout(None)
-                  return s
+                  return s, 0
+
+              def _socks5_connect(target_host: str, target_port: int) -> socket.socket:
+                  port_bytes = struct.pack("!H", target_port)
+                  # 1. Try IPv4 directly if target_host is already an IPv4 literal
+                  try:
+                      ip_bytes = socket.inet_aton(target_host)
+                      s, rep = _socks5_open_once(b"\x01" + ip_bytes + port_bytes)
+                      if s is not None:
+                          return s
+                      raise ConnectionError(f"SOCKS5 CONNECT failed for {target_host}:{target_port} (ipv4 code={rep})")
+                  except OSError:
+                      pass
+                  # 2. Try domain ATYP=0x03 first; if proxy returns code!=0 (e.g. code=4 Host unreachable / no remote DNS), fallback to resolved IPv4 ATYP=0x01
+                  hb = target_host.encode("utf-8")
+                  s, rep3 = _socks5_open_once(b"\x03" + bytes([len(hb)]) + hb + port_bytes)
+                  if s is not None:
+                      return s
+                  try:
+                      resolved_ip = socket.gethostbyname(target_host)
+                      ip_bytes = socket.inet_aton(resolved_ip)
+                      s2, rep1 = _socks5_open_once(b"\x01" + ip_bytes + port_bytes)
+                      if s2 is not None:
+                          return s2
+                      raise ConnectionError(f"SOCKS5 CONNECT failed for {target_host}:{target_port} (domain code={rep3}, ipv4={resolved_ip} code={rep1})")
+                  except ConnectionError:
+                      raise
+                  except Exception as dns_exc:
+                      raise ConnectionError(f"SOCKS5 CONNECT failed for {target_host}:{target_port} (domain code={rep3}, dns={dns_exc})")
 
               def _relay(a: socket.socket, b: socket.socket) -> None:
                   try:
