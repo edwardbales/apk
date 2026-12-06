@@ -1594,7 +1594,7 @@ jobs:
           # ==============================================================================
           # ENCRYPTED FIREBASE SESSION PERSISTENCE (Public-Repo Safe: Zero GitHub Cache!)
           # ==============================================================================
-          ENABLE_SESSION_CACHE = False
+          ENABLE_SESSION_CACHE = True
 
           def _session_enc_key() -> bytes:
               import hashlib
@@ -1645,6 +1645,52 @@ jobs:
               except Exception as exc:
                   print(f"[WARN] Could not save encrypted {site} session: {exc}")
 
+
+          def _normalize_imported_cookies(raw_cookies: Any) -> List[Dict[str, Any]]:
+              """Normalize Cookie-Editor / EditThisCookie JSON array into strict Playwright ctx.add_cookies() schema."""
+              if isinstance(raw_cookies, str):
+                  raw_cookies = json.loads(raw_cookies)
+              if isinstance(raw_cookies, dict) and isinstance(raw_cookies.get("cookies"), list):
+                  raw_cookies = raw_cookies["cookies"]
+              if not isinstance(raw_cookies, list):
+                  return []
+              out: List[Dict[str, Any]] = []
+              for c in raw_cookies:
+                  if not isinstance(c, dict):
+                      continue
+                  name = str(c.get("name") or "").strip()
+                  val = str(c.get("value") if c.get("value") is not None else "")
+                  domain = str(c.get("domain") or "").strip()
+                  path = str(c.get("path") or "/").strip() or "/"
+                  if not name or not domain:
+                      continue
+                  item: Dict[str, Any] = {
+                      "name": name,
+                      "value": val,
+                      "domain": domain,
+                      "path": path,
+                      "secure": bool(c.get("secure", False)),
+                      "httpOnly": bool(c.get("httpOnly", False)),
+                  }
+                  exp = c.get("expires") if c.get("expires") is not None else c.get("expirationDate")
+                  if exp is not None:
+                      try:
+                          exp_f = float(exp)
+                          if exp_f > 0:
+                              item["expires"] = exp_f
+                      except Exception:
+                          pass
+                  ss_raw = str(c.get("sameSite") or "").strip().lower()
+                  if ss_raw in ("strict",):
+                      item["sameSite"] = "Strict"
+                  elif ss_raw in ("lax",):
+                      item["sameSite"] = "Lax"
+                  elif ss_raw in ("none", "no_restriction"):
+                      item["sameSite"] = "None"
+                      item["secure"] = True
+                  out.append(item)
+              return out
+
           def load_encrypted_session(site: str) -> Optional[Dict[str, Any]]:
               """Load and verify encrypted Playwright storage_state from Firebase sessionCache/<site>."""
               if not ENABLE_SESSION_CACHE:
@@ -1655,6 +1701,17 @@ jobs:
                   return None
               try:
                   rec = fb_get(f"sessionCache/{site}") or {}
+                  if isinstance(rec, dict) and rec.get("importedCookies"):
+                      norm = _normalize_imported_cookies(rec.get("importedCookies"))
+                      if norm:
+                          state = {"cookies": norm, "origins": []}
+                          print(f"[SESSION] Imported {len(norm)} Cookie-Editor cookies for {site} — encrypting into sessionCache...")
+                          save_encrypted_session(site, state)
+                          try:
+                              fb_patch(f"sessionCache/{site}", {"importedCookies": None})
+                          except Exception:
+                              pass
+                          return state
                   blob = rec.get("blob") if isinstance(rec, dict) else None
                   if not blob or not isinstance(blob, str):
                       return None
@@ -4281,7 +4338,7 @@ jobs:
           # ==============================================================================
           # ENCRYPTED FIREBASE SESSION PERSISTENCE (Public-Repo Safe: Zero GitHub Cache!)
           # ==============================================================================
-          ENABLE_SESSION_CACHE = False
+          ENABLE_SESSION_CACHE = True
 
           def _session_enc_key() -> bytes:
               import hashlib
@@ -4332,6 +4389,52 @@ jobs:
               except Exception as exc:
                   print(f"[WARN] Could not save encrypted {site} session: {exc}")
 
+
+          def _normalize_imported_cookies(raw_cookies: Any) -> List[Dict[str, Any]]:
+              """Normalize Cookie-Editor / EditThisCookie JSON array into strict Playwright ctx.add_cookies() schema."""
+              if isinstance(raw_cookies, str):
+                  raw_cookies = json.loads(raw_cookies)
+              if isinstance(raw_cookies, dict) and isinstance(raw_cookies.get("cookies"), list):
+                  raw_cookies = raw_cookies["cookies"]
+              if not isinstance(raw_cookies, list):
+                  return []
+              out: List[Dict[str, Any]] = []
+              for c in raw_cookies:
+                  if not isinstance(c, dict):
+                      continue
+                  name = str(c.get("name") or "").strip()
+                  val = str(c.get("value") if c.get("value") is not None else "")
+                  domain = str(c.get("domain") or "").strip()
+                  path = str(c.get("path") or "/").strip() or "/"
+                  if not name or not domain:
+                      continue
+                  item: Dict[str, Any] = {
+                      "name": name,
+                      "value": val,
+                      "domain": domain,
+                      "path": path,
+                      "secure": bool(c.get("secure", False)),
+                      "httpOnly": bool(c.get("httpOnly", False)),
+                  }
+                  exp = c.get("expires") if c.get("expires") is not None else c.get("expirationDate")
+                  if exp is not None:
+                      try:
+                          exp_f = float(exp)
+                          if exp_f > 0:
+                              item["expires"] = exp_f
+                      except Exception:
+                          pass
+                  ss_raw = str(c.get("sameSite") or "").strip().lower()
+                  if ss_raw in ("strict",):
+                      item["sameSite"] = "Strict"
+                  elif ss_raw in ("lax",):
+                      item["sameSite"] = "Lax"
+                  elif ss_raw in ("none", "no_restriction"):
+                      item["sameSite"] = "None"
+                      item["secure"] = True
+                  out.append(item)
+              return out
+
           def load_encrypted_session(site: str) -> Optional[Dict[str, Any]]:
               """Load and verify encrypted Playwright storage_state from Firebase sessionCache/<site>."""
               if not ENABLE_SESSION_CACHE:
@@ -4342,6 +4445,17 @@ jobs:
                   return None
               try:
                   rec = fb_get(f"sessionCache/{site}") or {}
+                  if isinstance(rec, dict) and rec.get("importedCookies"):
+                      norm = _normalize_imported_cookies(rec.get("importedCookies"))
+                      if norm:
+                          state = {"cookies": norm, "origins": []}
+                          print(f"[SESSION] Imported {len(norm)} Cookie-Editor cookies for {site} — encrypting into sessionCache...")
+                          save_encrypted_session(site, state)
+                          try:
+                              fb_patch(f"sessionCache/{site}", {"importedCookies": None})
+                          except Exception:
+                              pass
+                          return state
                   blob = rec.get("blob") if isinstance(rec, dict) else None
                   if not blob or not isinstance(blob, str):
                       return None
