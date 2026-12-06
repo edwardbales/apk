@@ -837,17 +837,50 @@ jobs:
                 const u = profile.username;
                 const pw = profile.password;
                 const [rawScheme, rest] = srv.split("://");
-                const curlScheme = rawScheme === "socks5" ? "socks5h" : rawScheme;
-                const authUrl = u ? `${curlScheme}://${encodeURIComponent(u)}:${encodeURIComponent(pw)}@${rest}` : `${curlScheme}://${rest}`;
+                const primaryScheme = rawScheme === "socks5" ? "socks5h" : rawScheme;
+                const trySchemes = Array.from(new Set([primaryScheme, "http", "socks5h"]));
+                const endpoints = ["http://ip-api.com/json", "http://ipinfo.io/json", "https://api.ipify.org?format=json", "https://ipinfo.io/json"];
                 log(`🌐 Testing Proxy: ${srv} (auth=${u ? "yes" : "no"})`);
-                const curlOut = execFileSync("curl.exe", ["-sS", "--max-time", "20", "-x", authUrl, "https://ipinfo.io/json"], { encoding: "utf8" });
-                let pInfo = {};
-                try { pInfo = JSON.parse(curlOut); } catch (_) { throw new Error("Proxy returned non-JSON IP response: " + curlOut.slice(0, 140)); }
-                const pIp = String(pInfo.ip || "").trim();
-                if (!pIp) throw new Error("Proxy failed to return public IP");
+                let pInfo = null;
+                let pIp = "";
+                let lastErr = "Proxy test failed";
+                let usedScheme = primaryScheme;
+                for (const sc of trySchemes) {
+                  const authUrl = u ? `${sc}://${encodeURIComponent(u)}:${encodeURIComponent(pw)}@${rest}` : `${sc}://${rest}`;
+                  for (const ep of endpoints) {
+                    try {
+                      const args = ["-sS", "--max-time", "25", "--ssl-no-revoke", "-x", authUrl, ep];
+                      const curlOut = execFileSync("curl.exe", args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+                      const j = JSON.parse(curlOut);
+                      const ipCand = String(j.ip || j.query || "").trim();
+                      if (ipCand) {
+                        pInfo = { ip: ipCand, city: j.city || "", region: j.regionName || j.region || "", country: j.countryCode || j.country || "", org: j.org || j.isp || "" };
+                        pIp = ipCand;
+                        usedScheme = sc;
+                        break;
+                      }
+                    } catch (ce) {
+                      lastErr = String((ce && (ce.stderr || ce.message)) || ce).trim().slice(0, 220);
+                    }
+                  }
+                  if (pIp) break;
+                }
+                if (!pIp || !pInfo) throw new Error(`Proxy unreachable across HTTP/SOCKS5 (${lastErr})`);
                 const beforeIpStr = (ipBefore && ipBefore.ip) ? String(ipBefore.ip) : "";
                 if (beforeIpStr && pIp === beforeIpStr) throw new Error(`Proxy did not change IP (still ${pIp})`);
-                log(`🌐 Public IP via Proxy: ${pIp} (${pInfo.city || ""}, ${pInfo.country || ""}) · ${pInfo.org || ""}`);
+                log(`🌐 Public IP via Proxy (${usedScheme}): ${pIp} (${pInfo.city || ""}, ${pInfo.country || ""}) · ${pInfo.org || ""}`);
+                if (process.env.GITHUB_ENV) {
+                  try {
+                    fs.appendFileSync(process.env.GITHUB_ENV, [
+                      `VPN_ACTIVE=true`,
+                      `VPN_TYPE=proxy`,
+                      `VPN_PROFILE_NAME=${name}`,
+                      `VPN_PUBLIC_IP=${pIp}`,
+                      `VPN_REAL_IP=${beforeIpStr}`,
+                      `VPN_KEEP_PROXY=true`,
+                    ].join("\n") + "\n");
+                  } catch (_) {}
+                }
                 await report({
                   status: "ok",
                   connected: true,
