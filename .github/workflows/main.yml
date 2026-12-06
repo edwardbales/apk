@@ -878,6 +878,7 @@ jobs:
                       `VPN_PUBLIC_IP=${pIp}`,
                       `VPN_REAL_IP=${beforeIpStr}`,
                       `VPN_KEEP_PROXY=1`,
+                      `VPN_PROXY_SCHEME=${usedScheme === "socks5h" ? "socks5" : usedScheme}`,
                     ].join("\n") + "\n");
                   } catch (_) {}
                 }
@@ -1813,7 +1814,8 @@ jobs:
                           upstream.sendall(new_head + b"\r\n\r\n" + rest_bytes)
                           client.settimeout(None)
                           _relay(client, upstream)
-                  except Exception:
+                  except Exception as br_exc:
+                      print(f"[PROXY-BRIDGE] Tunnel error: {br_exc}")
                       try:
                           client.sendall(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
                       except Exception:
@@ -1864,7 +1866,10 @@ jobs:
                   p_user = os.getenv("PROXY_USER", "").strip() or str(p_obj.get("username", "")).strip()
                   p_pass = os.getenv("PROXY_PASS", "").strip() or str(p_obj.get("password", "")).strip()
                   if p_server and (mode == "proxy" or keep_proxy):
+                      verified_scheme = os.getenv("VPN_PROXY_SCHEME", "").strip().lower()
                       raw_srv = p_server if "://" in p_server else f"{proto}://{p_server}"
+                      if verified_scheme in ("http", "https", "socks5") and "://" in raw_srv:
+                          raw_srv = f"{verified_scheme}://{raw_srv.split('://', 1)[1]}"
                       ACTIVE_PROXY_CFG["server"] = raw_srv
                       if p_user:
                           ACTIVE_PROXY_CFG["username"] = p_user
@@ -2230,18 +2235,19 @@ jobs:
                               pass
                       page = ctx.new_page()
                       try:
-                          page.goto("https://submit.shutterstock.com/login?landing_page=%2Fdashboard&hl=en", wait_until="domcontentloaded", timeout=60000)
+                          page.goto("https://contributor-accounts.shutterstock.com/login", wait_until="domcontentloaded", timeout=60000)
                           page.wait_for_timeout(3500)
-                          email_sel = "input[type='email'], input[name='email'], input[name='username'], input[autocomplete='username'], input[autocomplete='email'], input#email-input, input[data-testid='email-input']"
-                          pass_sel = "input[type='password'], input[name='password'], input#password-input, input[data-testid='password-input']"
-                          page.wait_for_selector(email_sel, timeout=45000)
-                          page.locator(email_sel).first.fill(self.username)
-                          if page.locator(pass_sel).count() == 0:
+                          if "submit.shutterstock.com" not in page.url.lower():
+                              email_sel = "input[type='email'], input[name='email'], input[name='username'], input[autocomplete='username'], input[autocomplete='email'], input#email-input, input[data-testid='email-input']"
+                              pass_sel = "input[type='password'], input[name='password'], input#password-input, input[data-testid='password-input']"
+                              page.wait_for_selector(email_sel, timeout=45000)
+                              page.locator(email_sel).first.fill(self.username)
+                              if page.locator(pass_sel).count() == 0:
+                                  page.locator("button[type='submit']").first.click()
+                                  page.wait_for_selector(pass_sel, timeout=30000)
+                              page.locator(pass_sel).first.fill(self.password)
                               page.locator("button[type='submit']").first.click()
-                              page.wait_for_selector(pass_sel, timeout=30000)
-                          page.locator(pass_sel).first.fill(self.password)
-                          page.locator("button[type='submit']").first.click()
-                          page.wait_for_url("**/submit.shutterstock.com/dashboard**", timeout=60000)
+                              page.wait_for_url("**/submit.shutterstock.com/**", timeout=60000)
                       except Exception as ss_exc:
                           try:
                               shot = Path("videos") / f"shutterstock-login-debug-{int(time.time())}.png"
@@ -4467,7 +4473,8 @@ jobs:
                           upstream.sendall(new_head + b"\r\n\r\n" + rest_bytes)
                           client.settimeout(None)
                           _relay(client, upstream)
-                  except Exception:
+                  except Exception as br_exc:
+                      print(f"[PROXY-BRIDGE] Tunnel error: {br_exc}")
                       try:
                           client.sendall(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
                       except Exception:
@@ -4518,7 +4525,10 @@ jobs:
                   p_user = os.getenv("PROXY_USER", "").strip() or str(p_obj.get("username", "")).strip()
                   p_pass = os.getenv("PROXY_PASS", "").strip() or str(p_obj.get("password", "")).strip()
                   if p_server and (mode == "proxy" or keep_proxy):
+                      verified_scheme = os.getenv("VPN_PROXY_SCHEME", "").strip().lower()
                       raw_srv = p_server if "://" in p_server else f"{proto}://{p_server}"
+                      if verified_scheme in ("http", "https", "socks5") and "://" in raw_srv:
+                          raw_srv = f"{verified_scheme}://{raw_srv.split('://', 1)[1]}"
                       ACTIVE_PROXY_CFG["server"] = raw_srv
                       if p_user:
                           ACTIVE_PROXY_CFG["username"] = p_user
@@ -4884,18 +4894,19 @@ jobs:
                               pass
                       page = ctx.new_page()
                       try:
-                          page.goto("https://submit.shutterstock.com/login?landing_page=%2Fdashboard&hl=en", wait_until="domcontentloaded", timeout=60000)
+                          page.goto("https://contributor-accounts.shutterstock.com/login", wait_until="domcontentloaded", timeout=60000)
                           page.wait_for_timeout(3500)
-                          email_sel = "input[type='email'], input[name='email'], input[name='username'], input[autocomplete='username'], input[autocomplete='email'], input#email-input, input[data-testid='email-input']"
-                          pass_sel = "input[type='password'], input[name='password'], input#password-input, input[data-testid='password-input']"
-                          page.wait_for_selector(email_sel, timeout=45000)
-                          page.locator(email_sel).first.fill(self.username)
-                          if page.locator(pass_sel).count() == 0:
+                          if "submit.shutterstock.com" not in page.url.lower():
+                              email_sel = "input[type='email'], input[name='email'], input[name='username'], input[autocomplete='username'], input[autocomplete='email'], input#email-input, input[data-testid='email-input']"
+                              pass_sel = "input[type='password'], input[name='password'], input#password-input, input[data-testid='password-input']"
+                              page.wait_for_selector(email_sel, timeout=45000)
+                              page.locator(email_sel).first.fill(self.username)
+                              if page.locator(pass_sel).count() == 0:
+                                  page.locator("button[type='submit']").first.click()
+                                  page.wait_for_selector(pass_sel, timeout=30000)
+                              page.locator(pass_sel).first.fill(self.password)
                               page.locator("button[type='submit']").first.click()
-                              page.wait_for_selector(pass_sel, timeout=30000)
-                          page.locator(pass_sel).first.fill(self.password)
-                          page.locator("button[type='submit']").first.click()
-                          page.wait_for_url("**/submit.shutterstock.com/dashboard**", timeout=60000)
+                              page.wait_for_url("**/submit.shutterstock.com/**", timeout=60000)
                       except Exception as ss_exc:
                           try:
                               shot = Path("videos") / f"shutterstock-login-debug-{int(time.time())}.png"
