@@ -188,10 +188,43 @@ jobs:
             & $ff -version | Select-Object -First 1
           }
 
-      - name: 🎨 Install Vector Converter (Ghostscript + Inkscape for AI/SVG -> EPS 10 + JPG)
+      - name: 🎨 Install Vector Converter (Only when pending Vector files exist in Queue)
         if: ${{ steps.sched_gate.outputs.skip != 'true' && github.event.inputs.run_mode != 'vpn_test' }}
+        timeout-minutes: 8
+        continue-on-error: true
         shell: pwsh
+        env:
+          FIREBASE_URL: ${{ secrets.FIREBASE_URL || 'https://stock-automation-99ed7-default-rtdb.firebaseio.com' }}
+          FIREBASE_SECRET: ${{ secrets.FIREBASE_SECRET }}
         run: |
+          $needVec = $false
+          try {
+            $base = $env:FIREBASE_URL.TrimEnd('/')
+            $u = "$base/stockQueue.json"
+            if ($env:FIREBASE_SECRET) { $u = "$u?auth=$($env:FIREBASE_SECRET)" }
+            $q = Invoke-RestMethod -Uri $u -Method Get -TimeoutSec 15
+            if ($q -and $q -is [PSCustomObject]) {
+              foreach ($prop in $q.PSObject.Properties) {
+                $it = $prop.Value
+                if (-not $it) { continue }
+                $st = "$($it.status)".ToLower()
+                if ($st -ne "pending" -and $st -ne "partial_failed") { continue }
+                $ct = "$($it.contentType)".ToUpper()
+                $fn = "$($it.fileName)".ToLower()
+                if ($ct -eq "VECTOR" -or $fn -match '\.(ai|svg|eps)$') {
+                  $needVec = $true
+                  break
+                }
+              }
+            }
+          } catch {
+            Write-Host "[VECTOR] Queue pre-check error: $($_.Exception.Message)"
+          }
+          if (-not $needVec) {
+            Write-Host "[VECTOR] No pending vector files (.ai/.svg/.eps) in queue — skipping Ghostscript & Inkscape install!"
+            exit 0
+          }
+          Write-Host "[VECTOR] Pending vector file(s) found — installing Ghostscript + Inkscape..."
           if (-not (Get-Command gswin64c -ErrorAction SilentlyContinue)) {
             choco install ghostscript -y --no-progress | Out-Null
           }
