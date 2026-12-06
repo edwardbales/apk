@@ -131,9 +131,12 @@ jobs:
         if: ${{ steps.sched_gate.outputs.skip != 'true' && github.event.inputs.run_mode != 'vpn_test' }}
         shell: pwsh
         run: |
-          python -m pip install --upgrade pip
-          pip install requests boto3 playwright pillow paramiko
-          playwright install chromium
+          $pyExe = (Get-Command python).Source
+          "PYTHON_EXE=$pyExe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "[PYTHON] Using interpreter: $pyExe"
+          & $pyExe -m pip install --upgrade pip
+          & $pyExe -m pip install requests boto3 playwright pillow paramiko
+          & $pyExe -m playwright install chromium
 
       - name: ⏱ Natural Schedule Jitter (0-15 min on cron runs only)
         if: ${{ steps.sched_gate.outputs.skip != 'true' && github.event_name == 'schedule' }}
@@ -195,11 +198,11 @@ jobs:
           if (-not (Get-Command inkscape -ErrorAction SilentlyContinue)) {
             choco install inkscape -y --no-progress | Out-Null
           }
-          $env:Path = [System.Environment]::GetEnvironmentVariable("Path","Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path","User")
-          foreach ($dir in @("C:/Program Files/Inkscape/bin", "C:/Program Files/gs/gs*/bin")) {
-            Get-Item $dir -ErrorAction SilentlyContinue | ForEach-Object { echo $_.FullName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append }
+          # Only add Ghostscript to GITHUB_PATH (NEVER Inkscape/bin because Inkscape ships its own python.exe!)
+          # stock_uploader.py locates Inkscape directly from Program Files.
+          Get-Item "C:/Program Files/gs/gs*/bin" -ErrorAction SilentlyContinue | ForEach-Object {
+            echo $_.FullName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           }
-          pip install --quiet Pillow
 
       - name: 🎲 Randomize Machine Identity
         if: ${{ steps.sched_gate.outputs.skip != 'true' && github.event.inputs.run_mode != 'vpn_test' }}
@@ -3408,7 +3411,9 @@ jobs:
           UA_GROUP: ${{ github.event.inputs.ua_group || 'random' }}
           RUN_MODE: ${{ github.event.inputs.run_mode || 'automation' }}
           FORCE_RUN: ${{ github.event.inputs.force_run || 'false' }}
-        run: python stock_uploader.py
+        run: |
+          $py = if ($env:PYTHON_EXE) { $env:PYTHON_EXE } else { "python" }
+          & $py stock_uploader.py
 
       - name: 📝 Create stock_earnings.py (Post-Upload Collector)
         if: ${{ github.event.inputs.run_mode != 'vpn_test' }}
@@ -6376,7 +6381,9 @@ jobs:
           VECTEEZY_GMAIL_USER: ${{ secrets.VECTEEZY_GMAIL_USER }}
           VECTEEZY_GMAIL_PASS: ${{ secrets.VECTEEZY_GMAIL_PASS }}
           CREDS_JSON: ${{ github.event.inputs.creds_json || toJson(github.event.client_payload.creds_json) || '' }}
-        run: python stock_earnings.py
+        run: |
+          $py = if ($env:PYTHON_EXE) { $env:PYTHON_EXE } else { "python" }
+          & $py stock_earnings.py
 
       - name: 🔐 VPN disconnect
         if: always()
