@@ -2585,28 +2585,43 @@ jobs:
                       page = ctx.new_page()
                       page.goto(f"{self.BASE}/index.php?page=my_uploads", wait_until="domcontentloaded", timeout=60000)
                       page.wait_for_timeout(4000)
-                      # Check if Pond5 is already logged in via browser fetch (avoids false "expired" on Cloudflare TLS)
+                      # Check if Pond5 is already logged in via X-Access-Token in page HTML + browser AJAX fetch
                       already_in = False
                       try:
-                          bal_txt = page.evaluate("async () => { const r = await fetch('/ajax/user/balance', {credentials:'include', headers:{'X-Requested-With':'XMLHttpRequest'}}); return await r.text(); }")
-                          print(f"[POND5-DEBUG] url={page.url} bal_len={len(bal_txt or '')} head={str(bal_txt or '')[:140]}")
-                          if bal_txt and bal_txt.strip().startswith("{") and any(k in bal_txt for k in ('"info"', '"balance"', '"total"', '"userId"')):
+                          html_txt = page.content()
+                          m_tok = re.search(r"['\"]X-Access-Token['\"]\s*:\s*['\"]([^'\"]+)['\"]", html_txt, re.I)
+                          p5_tok = m_tok.group(1) if m_tok else ""
+                          if p5_tok:
+                              self.session.headers["X-Access-Token"] = p5_tok
+                          hdr_js = f"{{'X-Requested-With':'XMLHttpRequest','Accept':'application/json'" + (f",'X-Access-Token':'{p5_tok}'" if p5_tok else "") + "}"
+                          bal_res = page.evaluate(f"async () => {{ const r = await fetch('/ajax/user/balance', {{credentials:'include', headers:{hdr_js}}}); return {{status:r.status, text: await r.text()}}; }}")
+                          bal_st = bal_res.get("status", 0) if isinstance(bal_res, dict) else 0
+                          bal_txt = str(bal_res.get("text", "") if isinstance(bal_res, dict) else "")
+                          now_d = datetime.now(DHAKA_TZ)
+                          fin_res = page.evaluate(f"async () => {{ const r = await fetch('/ajax/user-account/financials/{now_d.year}/{now_d.month:02d}', {{credentials:'include', headers:{hdr_js}}}); return {{status:r.status, text: await r.text()}}; }}")
+                          fin_st = fin_res.get("status", 0) if isinstance(fin_res, dict) else 0
+                          fin_txt = str(fin_res.get("text", "") if isinstance(fin_res, dict) else "")
+                          sal_res = page.evaluate(f"async () => {{ const r = await fetch('/ajax/dashboard/sales', {{credentials:'include', headers:{hdr_js}}}); return {{status:r.status, text: await r.text()}}; }}")
+                          sal_st = sal_res.get("status", 0) if isinstance(sal_res, dict) else 0
+                          sal_txt = str(sal_res.get("text", "") if isinstance(sal_res, dict) else "")
+                          print(f"[POND5-DEBUG] url={page.url} tok={bool(p5_tok)} bal={bal_st}({len(bal_txt)}) fin={fin_st}({len(fin_txt)}) sal={sal_st}({len(sal_txt)})")
+                          if bal_txt.strip().startswith("{") and any(k in bal_txt for k in ('"info"', '"balance"', '"total"', '"userId"')):
                               already_in = True
-                              print("[OK] Pond5 resumed inside Playwright browser session!")
-                              # Pre-fetch earnings JSONs via browser in case raw requests gets Cloudflare-blocked later
                               self._pw_cached_bal = json.loads(bal_txt)
-                              try:
-                                  now_d = datetime.now(DHAKA_TZ)
-                                  fin_txt = page.evaluate(f"async () => {{ const r = await fetch('/ajax/user-account/financials/{now_d.year}/{now_d.month:02d}', {{credentials:'include'}}); return await r.text(); }}")
-                                  if fin_txt and fin_txt.strip().startswith("{"):
-                                      self._pw_cached_fin = json.loads(fin_txt)
-                                  sal_txt = page.evaluate("async () => { const r = await fetch('/ajax/dashboard/sales', {credentials:'include'}); return await r.text(); }")
-                                  if sal_txt and sal_txt.strip().startswith("{"):
-                                      self._pw_cached_sales = json.loads(sal_txt)
-                              except Exception:
-                                  pass
-                      except Exception:
-                          pass
+                          elif fin_txt.strip().startswith("{") and '"financials"' in fin_txt:
+                              already_in = True
+                              self._pw_cached_bal = {}
+                          elif p5_tok and "login" not in page.url.lower():
+                              already_in = True
+                              self._pw_cached_bal = {}
+                          if already_in:
+                              print("[OK] Pond5 resumed inside Playwright browser session!")
+                              if fin_txt.strip().startswith("{"):
+                                  self._pw_cached_fin = json.loads(fin_txt)
+                              if sal_txt.strip().startswith("{"):
+                                  self._pw_cached_sales = json.loads(sal_txt)
+                      except Exception as p5_dbg_exc:
+                          print(f"[POND5-DEBUG] eval error: {p5_dbg_exc}")
                       if not already_in:
                           if not self.username or not self.password:
                               browser.close()
@@ -5387,28 +5402,43 @@ jobs:
                       page = ctx.new_page()
                       page.goto(f"{self.BASE}/index.php?page=my_uploads", wait_until="domcontentloaded", timeout=60000)
                       page.wait_for_timeout(4000)
-                      # Check if Pond5 is already logged in via browser fetch (avoids false "expired" on Cloudflare TLS)
+                      # Check if Pond5 is already logged in via X-Access-Token in page HTML + browser AJAX fetch
                       already_in = False
                       try:
-                          bal_txt = page.evaluate("async () => { const r = await fetch('/ajax/user/balance', {credentials:'include', headers:{'X-Requested-With':'XMLHttpRequest'}}); return await r.text(); }")
-                          print(f"[POND5-DEBUG] url={page.url} bal_len={len(bal_txt or '')} head={str(bal_txt or '')[:140]}")
-                          if bal_txt and bal_txt.strip().startswith("{") and any(k in bal_txt for k in ('"info"', '"balance"', '"total"', '"userId"')):
+                          html_txt = page.content()
+                          m_tok = re.search(r"['\"]X-Access-Token['\"]\s*:\s*['\"]([^'\"]+)['\"]", html_txt, re.I)
+                          p5_tok = m_tok.group(1) if m_tok else ""
+                          if p5_tok:
+                              self.session.headers["X-Access-Token"] = p5_tok
+                          hdr_js = f"{{'X-Requested-With':'XMLHttpRequest','Accept':'application/json'" + (f",'X-Access-Token':'{p5_tok}'" if p5_tok else "") + "}"
+                          bal_res = page.evaluate(f"async () => {{ const r = await fetch('/ajax/user/balance', {{credentials:'include', headers:{hdr_js}}}); return {{status:r.status, text: await r.text()}}; }}")
+                          bal_st = bal_res.get("status", 0) if isinstance(bal_res, dict) else 0
+                          bal_txt = str(bal_res.get("text", "") if isinstance(bal_res, dict) else "")
+                          now_d = datetime.now(DHAKA_TZ)
+                          fin_res = page.evaluate(f"async () => {{ const r = await fetch('/ajax/user-account/financials/{now_d.year}/{now_d.month:02d}', {{credentials:'include', headers:{hdr_js}}}); return {{status:r.status, text: await r.text()}}; }}")
+                          fin_st = fin_res.get("status", 0) if isinstance(fin_res, dict) else 0
+                          fin_txt = str(fin_res.get("text", "") if isinstance(fin_res, dict) else "")
+                          sal_res = page.evaluate(f"async () => {{ const r = await fetch('/ajax/dashboard/sales', {{credentials:'include', headers:{hdr_js}}}); return {{status:r.status, text: await r.text()}}; }}")
+                          sal_st = sal_res.get("status", 0) if isinstance(sal_res, dict) else 0
+                          sal_txt = str(sal_res.get("text", "") if isinstance(sal_res, dict) else "")
+                          print(f"[POND5-DEBUG] url={page.url} tok={bool(p5_tok)} bal={bal_st}({len(bal_txt)}) fin={fin_st}({len(fin_txt)}) sal={sal_st}({len(sal_txt)})")
+                          if bal_txt.strip().startswith("{") and any(k in bal_txt for k in ('"info"', '"balance"', '"total"', '"userId"')):
                               already_in = True
-                              print("[OK] Pond5 resumed inside Playwright browser session!")
-                              # Pre-fetch earnings JSONs via browser in case raw requests gets Cloudflare-blocked later
                               self._pw_cached_bal = json.loads(bal_txt)
-                              try:
-                                  now_d = datetime.now(DHAKA_TZ)
-                                  fin_txt = page.evaluate(f"async () => {{ const r = await fetch('/ajax/user-account/financials/{now_d.year}/{now_d.month:02d}', {{credentials:'include'}}); return await r.text(); }}")
-                                  if fin_txt and fin_txt.strip().startswith("{"):
-                                      self._pw_cached_fin = json.loads(fin_txt)
-                                  sal_txt = page.evaluate("async () => { const r = await fetch('/ajax/dashboard/sales', {credentials:'include'}); return await r.text(); }")
-                                  if sal_txt and sal_txt.strip().startswith("{"):
-                                      self._pw_cached_sales = json.loads(sal_txt)
-                              except Exception:
-                                  pass
-                      except Exception:
-                          pass
+                          elif fin_txt.strip().startswith("{") and '"financials"' in fin_txt:
+                              already_in = True
+                              self._pw_cached_bal = {}
+                          elif p5_tok and "login" not in page.url.lower():
+                              already_in = True
+                              self._pw_cached_bal = {}
+                          if already_in:
+                              print("[OK] Pond5 resumed inside Playwright browser session!")
+                              if fin_txt.strip().startswith("{"):
+                                  self._pw_cached_fin = json.loads(fin_txt)
+                              if sal_txt.strip().startswith("{"):
+                                  self._pw_cached_sales = json.loads(sal_txt)
+                      except Exception as p5_dbg_exc:
+                          print(f"[POND5-DEBUG] eval error: {p5_dbg_exc}")
                       if not already_in:
                           if not self.username or not self.password:
                               browser.close()
