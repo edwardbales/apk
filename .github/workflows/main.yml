@@ -1290,7 +1290,16 @@ jobs:
               is_headless = os.getenv("HEADLESS", "false").strip().lower() == "true"
               browser = pw.chromium.launch(
                   headless=is_headless,
-                  proxy=ACTIVE_PROXY_CFG if ACTIVE_PROXY_CFG.get("server") else None,
+                  proxy=(
+                      {"server": _start_local_socks5_http_bridge(
+                          ACTIVE_PROXY_CFG["server"].split("://", 1)[1].rsplit(":", 1)[0],
+                          int(ACTIVE_PROXY_CFG["server"].split("://", 1)[1].rsplit(":", 1)[1]),
+                          ACTIVE_PROXY_CFG.get("username", ""),
+                          ACTIVE_PROXY_CFG.get("password", ""),
+                      )}
+                      if (ACTIVE_PROXY_CFG.get("server", "").lower().startswith("socks5") and ACTIVE_PROXY_CFG.get("username"))
+                      else (ACTIVE_PROXY_CFG if ACTIVE_PROXY_CFG.get("server") else None)
+                  ),
                   args=[
                       "--no-sandbox",
                       "--disable-webrtc",
@@ -1673,6 +1682,171 @@ jobs:
                       for c in sess.cookies
                   ]
               }
+
+
+          _LOCAL_SOCKS5_BRIDGE_URL: str = ""
+
+          def _start_local_socks5_http_bridge(socks_host: str, socks_port: int, username: str, password: str) -> str:
+              """Start a local HTTP/CONNECT proxy on 127.0.0.1 that tunnels to an authenticated SOCKS5 proxy.
+              Fixes Playwright/Chromium error: 'Browser does not support socks5 proxy authentication'."""
+              global _LOCAL_SOCKS5_BRIDGE_URL
+              if _LOCAL_SOCKS5_BRIDGE_URL:
+                  return _LOCAL_SOCKS5_BRIDGE_URL
+              import socket, struct, select, threading
+              from urllib.parse import urlsplit
+
+              def _recv_exact(sock: socket.socket, n: int) -> bytes:
+                  buf = bytearray()
+                  while len(buf) < n:
+                      chunk = sock.recv(n - len(buf))
+                      if not chunk:
+                          raise ConnectionError("Unexpected EOF from SOCKS5 proxy")
+                      buf.extend(chunk)
+                  return bytes(buf)
+
+              def _socks5_connect(target_host: str, target_port: int) -> socket.socket:
+                  s = socket.create_connection((socks_host, socks_port), timeout=25)
+                  s.settimeout(25)
+                  if username:
+                      s.sendall(b"\x05\x02\x00\x02")
+                  else:
+                      s.sendall(b"\x05\x01\x00")
+                  ver, method = _recv_exact(s, 2)
+                  if ver != 5 or method == 0xFF:
+                      s.close()
+                      raise ConnectionError(f"SOCKS5 handshake rejected (ver={ver}, method={method})")
+                  if method == 2:
+                      ub = username.encode("utf-8")
+                      pb = password.encode("utf-8")
+                      s.sendall(b"\x01" + bytes([len(ub)]) + ub + bytes([len(pb)]) + pb)
+                      aver, astatus = _recv_exact(s, 2)
+                      if astatus != 0:
+                          s.close()
+                          raise ConnectionError("SOCKS5 username/password authentication failed")
+                  hb = target_host.encode("utf-8")
+                  s.sendall(b"\x05\x01\x00\x03" + bytes([len(hb)]) + hb + struct.pack("!H", target_port))
+                  hdr = _recv_exact(s, 4)
+                  if hdr[1] != 0:
+                      s.close()
+                      raise ConnectionError(f"SOCKS5 CONNECT failed (code={hdr[1]})")
+                  atyp = hdr[3]
+                  if atyp == 1:
+                      _recv_exact(s, 4)
+                  elif atyp == 3:
+                      dlen = _recv_exact(s, 1)[0]
+                      _recv_exact(s, dlen)
+                  elif atyp == 4:
+                      _recv_exact(s, 16)
+                  _recv_exact(s, 2)
+                  s.settimeout(None)
+                  return s
+
+              def _relay(a: socket.socket, b: socket.socket) -> None:
+                  try:
+                      while True:
+                          rlist, _, _ = select.select([a, b], [], [], 60)
+                          if not rlist:
+                              break
+                          for src in rlist:
+                              dst = b if src is a else a
+                              data = src.recv(65536)
+                              if not data:
+                                  return
+                              dst.sendall(data)
+                  except Exception:
+                      pass
+
+              def _handle_client(client: socket.socket) -> None:
+                  upstream = None
+                  try:
+                      client.settimeout(25)
+                      raw = bytearray()
+                      while b"\r\n\r\n" not in raw and len(raw) < 65536:
+                          chunk = client.recv(4096)
+                          if not chunk:
+                              return
+                          raw.extend(chunk)
+                      header_end = raw.find(b"\r\n\r\n")
+                      if header_end < 0:
+                          return
+                      head_bytes = bytes(raw[:header_end])
+                      rest_bytes = bytes(raw[header_end + 4:])
+                      first_line = head_bytes.split(b"\r\n", 1)[0].decode("latin1", errors="ignore")
+                      parts = first_line.split()
+                      if len(parts) < 2:
+                          return
+                      method, target = parts[0].upper(), parts[1]
+                      if method == "CONNECT":
+                          if ":" in target:
+                              thost, tport_s = target.rsplit(":", 1)
+                              tport = int(tport_s)
+                          else:
+                              thost, tport = target, 443
+                          upstream = _socks5_connect(thost, tport)
+                          client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                          if rest_bytes:
+                              upstream.sendall(rest_bytes)
+                          client.settimeout(None)
+                          _relay(client, upstream)
+                      else:
+                          u = urlsplit(target)
+                          thost = u.hostname or ""
+                          tport = u.port or 80
+                          if not thost:
+                              for ln in head_bytes.split(b"\r\n")[1:]:
+                                  if ln.lower().startswith(b"host:"):
+                                      hval = ln.split(b":", 1)[1].decode("latin1").strip()
+                                      if ":" in hval:
+                                          thost, tport_s = hval.rsplit(":", 1)
+                                          tport = int(tport_s)
+                                      else:
+                                          thost = hval
+                                      break
+                          if not thost:
+                              return
+                          upstream = _socks5_connect(thost, tport)
+                          req_path = (u.path or "/") + (f"?{u.query}" if u.query else "")
+                          lines = head_bytes.split(b"\r\n")
+                          proto_ver = parts[2] if len(parts) >= 3 else "HTTP/1.1"
+                          lines[0] = f"{method} {req_path} {proto_ver}".encode("latin1")
+                          new_head = b"\r\n".join(ln for ln in lines if not ln.lower().startswith(b"proxy-connection:"))
+                          upstream.sendall(new_head + b"\r\n\r\n" + rest_bytes)
+                          client.settimeout(None)
+                          _relay(client, upstream)
+                  except Exception:
+                      try:
+                          client.sendall(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
+                      except Exception:
+                          pass
+                  finally:
+                      try:
+                          client.close()
+                      except Exception:
+                          pass
+                      if upstream:
+                          try:
+                              upstream.close()
+                          except Exception:
+                              pass
+
+              srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+              srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+              srv.bind(("127.0.0.1", 0))
+              srv.listen(128)
+              port = srv.getsockname()[1]
+
+              def _accept_loop() -> None:
+                  while True:
+                      try:
+                          c, _ = srv.accept()
+                          threading.Thread(target=_handle_client, args=(c,), daemon=True).start()
+                      except Exception:
+                          break
+
+              threading.Thread(target=_accept_loop, daemon=True).start()
+              _LOCAL_SOCKS5_BRIDGE_URL = f"http://127.0.0.1:{port}"
+              print(f"[PROXY] Started local HTTP->SOCKS5 auth bridge at {_LOCAL_SOCKS5_BRIDGE_URL} -> socks5://{socks_host}:{socks_port}")
+              return _LOCAL_SOCKS5_BRIDGE_URL
 
           def load_active_proxy_from_firebase() -> Dict[str, str]:
               """Load HTTP/HTTPS/SOCKS5 proxy from Firebase dashboardSettings/vpn/proxy when mode=='proxy' or keepProxy is True."""
@@ -3770,7 +3944,16 @@ jobs:
               is_headless = os.getenv("HEADLESS", "false").strip().lower() == "true"
               browser = pw.chromium.launch(
                   headless=is_headless,
-                  proxy=ACTIVE_PROXY_CFG if ACTIVE_PROXY_CFG.get("server") else None,
+                  proxy=(
+                      {"server": _start_local_socks5_http_bridge(
+                          ACTIVE_PROXY_CFG["server"].split("://", 1)[1].rsplit(":", 1)[0],
+                          int(ACTIVE_PROXY_CFG["server"].split("://", 1)[1].rsplit(":", 1)[1]),
+                          ACTIVE_PROXY_CFG.get("username", ""),
+                          ACTIVE_PROXY_CFG.get("password", ""),
+                      )}
+                      if (ACTIVE_PROXY_CFG.get("server", "").lower().startswith("socks5") and ACTIVE_PROXY_CFG.get("username"))
+                      else (ACTIVE_PROXY_CFG if ACTIVE_PROXY_CFG.get("server") else None)
+                  ),
                   args=[
                       "--no-sandbox",
                       "--disable-webrtc",
@@ -4153,6 +4336,171 @@ jobs:
                       for c in sess.cookies
                   ]
               }
+
+
+          _LOCAL_SOCKS5_BRIDGE_URL: str = ""
+
+          def _start_local_socks5_http_bridge(socks_host: str, socks_port: int, username: str, password: str) -> str:
+              """Start a local HTTP/CONNECT proxy on 127.0.0.1 that tunnels to an authenticated SOCKS5 proxy.
+              Fixes Playwright/Chromium error: 'Browser does not support socks5 proxy authentication'."""
+              global _LOCAL_SOCKS5_BRIDGE_URL
+              if _LOCAL_SOCKS5_BRIDGE_URL:
+                  return _LOCAL_SOCKS5_BRIDGE_URL
+              import socket, struct, select, threading
+              from urllib.parse import urlsplit
+
+              def _recv_exact(sock: socket.socket, n: int) -> bytes:
+                  buf = bytearray()
+                  while len(buf) < n:
+                      chunk = sock.recv(n - len(buf))
+                      if not chunk:
+                          raise ConnectionError("Unexpected EOF from SOCKS5 proxy")
+                      buf.extend(chunk)
+                  return bytes(buf)
+
+              def _socks5_connect(target_host: str, target_port: int) -> socket.socket:
+                  s = socket.create_connection((socks_host, socks_port), timeout=25)
+                  s.settimeout(25)
+                  if username:
+                      s.sendall(b"\x05\x02\x00\x02")
+                  else:
+                      s.sendall(b"\x05\x01\x00")
+                  ver, method = _recv_exact(s, 2)
+                  if ver != 5 or method == 0xFF:
+                      s.close()
+                      raise ConnectionError(f"SOCKS5 handshake rejected (ver={ver}, method={method})")
+                  if method == 2:
+                      ub = username.encode("utf-8")
+                      pb = password.encode("utf-8")
+                      s.sendall(b"\x01" + bytes([len(ub)]) + ub + bytes([len(pb)]) + pb)
+                      aver, astatus = _recv_exact(s, 2)
+                      if astatus != 0:
+                          s.close()
+                          raise ConnectionError("SOCKS5 username/password authentication failed")
+                  hb = target_host.encode("utf-8")
+                  s.sendall(b"\x05\x01\x00\x03" + bytes([len(hb)]) + hb + struct.pack("!H", target_port))
+                  hdr = _recv_exact(s, 4)
+                  if hdr[1] != 0:
+                      s.close()
+                      raise ConnectionError(f"SOCKS5 CONNECT failed (code={hdr[1]})")
+                  atyp = hdr[3]
+                  if atyp == 1:
+                      _recv_exact(s, 4)
+                  elif atyp == 3:
+                      dlen = _recv_exact(s, 1)[0]
+                      _recv_exact(s, dlen)
+                  elif atyp == 4:
+                      _recv_exact(s, 16)
+                  _recv_exact(s, 2)
+                  s.settimeout(None)
+                  return s
+
+              def _relay(a: socket.socket, b: socket.socket) -> None:
+                  try:
+                      while True:
+                          rlist, _, _ = select.select([a, b], [], [], 60)
+                          if not rlist:
+                              break
+                          for src in rlist:
+                              dst = b if src is a else a
+                              data = src.recv(65536)
+                              if not data:
+                                  return
+                              dst.sendall(data)
+                  except Exception:
+                      pass
+
+              def _handle_client(client: socket.socket) -> None:
+                  upstream = None
+                  try:
+                      client.settimeout(25)
+                      raw = bytearray()
+                      while b"\r\n\r\n" not in raw and len(raw) < 65536:
+                          chunk = client.recv(4096)
+                          if not chunk:
+                              return
+                          raw.extend(chunk)
+                      header_end = raw.find(b"\r\n\r\n")
+                      if header_end < 0:
+                          return
+                      head_bytes = bytes(raw[:header_end])
+                      rest_bytes = bytes(raw[header_end + 4:])
+                      first_line = head_bytes.split(b"\r\n", 1)[0].decode("latin1", errors="ignore")
+                      parts = first_line.split()
+                      if len(parts) < 2:
+                          return
+                      method, target = parts[0].upper(), parts[1]
+                      if method == "CONNECT":
+                          if ":" in target:
+                              thost, tport_s = target.rsplit(":", 1)
+                              tport = int(tport_s)
+                          else:
+                              thost, tport = target, 443
+                          upstream = _socks5_connect(thost, tport)
+                          client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                          if rest_bytes:
+                              upstream.sendall(rest_bytes)
+                          client.settimeout(None)
+                          _relay(client, upstream)
+                      else:
+                          u = urlsplit(target)
+                          thost = u.hostname or ""
+                          tport = u.port or 80
+                          if not thost:
+                              for ln in head_bytes.split(b"\r\n")[1:]:
+                                  if ln.lower().startswith(b"host:"):
+                                      hval = ln.split(b":", 1)[1].decode("latin1").strip()
+                                      if ":" in hval:
+                                          thost, tport_s = hval.rsplit(":", 1)
+                                          tport = int(tport_s)
+                                      else:
+                                          thost = hval
+                                      break
+                          if not thost:
+                              return
+                          upstream = _socks5_connect(thost, tport)
+                          req_path = (u.path or "/") + (f"?{u.query}" if u.query else "")
+                          lines = head_bytes.split(b"\r\n")
+                          proto_ver = parts[2] if len(parts) >= 3 else "HTTP/1.1"
+                          lines[0] = f"{method} {req_path} {proto_ver}".encode("latin1")
+                          new_head = b"\r\n".join(ln for ln in lines if not ln.lower().startswith(b"proxy-connection:"))
+                          upstream.sendall(new_head + b"\r\n\r\n" + rest_bytes)
+                          client.settimeout(None)
+                          _relay(client, upstream)
+                  except Exception:
+                      try:
+                          client.sendall(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
+                      except Exception:
+                          pass
+                  finally:
+                      try:
+                          client.close()
+                      except Exception:
+                          pass
+                      if upstream:
+                          try:
+                              upstream.close()
+                          except Exception:
+                              pass
+
+              srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+              srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+              srv.bind(("127.0.0.1", 0))
+              srv.listen(128)
+              port = srv.getsockname()[1]
+
+              def _accept_loop() -> None:
+                  while True:
+                      try:
+                          c, _ = srv.accept()
+                          threading.Thread(target=_handle_client, args=(c,), daemon=True).start()
+                      except Exception:
+                          break
+
+              threading.Thread(target=_accept_loop, daemon=True).start()
+              _LOCAL_SOCKS5_BRIDGE_URL = f"http://127.0.0.1:{port}"
+              print(f"[PROXY] Started local HTTP->SOCKS5 auth bridge at {_LOCAL_SOCKS5_BRIDGE_URL} -> socks5://{socks_host}:{socks_port}")
+              return _LOCAL_SOCKS5_BRIDGE_URL
 
           def load_active_proxy_from_firebase() -> Dict[str, str]:
               """Load HTTP/HTTPS/SOCKS5 proxy from Firebase dashboardSettings/vpn/proxy when mode=='proxy' or keepProxy is True."""
