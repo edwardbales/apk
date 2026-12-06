@@ -2136,10 +2136,20 @@ jobs:
                   })
 
               def login(self) -> bool:
+                  ad_saved = load_encrypted_session("adobe")
+                  if ad_saved and ad_saved.get("cookies"):
+                      for c in ad_saved["cookies"]:
+                          self.session.cookies.set(c["name"], c["value"], domain=c.get("domain", ""), path=c.get("path", "/"))
+                      try:
+                          chk = self.session.get("https://contributor.stock.adobe.com/en/user/statistics/overview", timeout=20)
+                          if chk.status_code == 200 and chk.text.strip().startswith("{"):
+                              print("[OK] Adobe Stock resumed from encrypted Firebase session")
+                              return True
+                      except Exception:
+                          pass
                   with sync_playwright() as p:
                       Path("videos").mkdir(parents=True, exist_ok=True)
                       browser, ctx = create_antidetect_context(p, record_video_dir="videos")
-                      ad_saved = load_encrypted_session("adobe")
                       if ad_saved and ad_saved.get("cookies"):
                           try:
                               ctx.add_cookies(ad_saved["cookies"])
@@ -2748,8 +2758,6 @@ jobs:
                       raise RuntimeError(f"Freepik {method} {path_or_url} non-JSON HTTP {r.status_code}: {r.text[:250]}")
 
               def login(self) -> bool:
-                  if not self.email or not self.password:
-                      raise RuntimeError("FREEPIK_EMAIL or FREEPIK_PASSWORD secret is empty")
                   site_key = "6Ldd2BkuAAAAAGbqFmFzKRwRDKTkROL7UluHkcGS"
                   self.close()
                   self._pw = sync_playwright().start()
@@ -4880,10 +4888,20 @@ jobs:
                   })
 
               def login(self) -> bool:
+                  ad_saved = load_encrypted_session("adobe")
+                  if ad_saved and ad_saved.get("cookies"):
+                      for c in ad_saved["cookies"]:
+                          self.session.cookies.set(c["name"], c["value"], domain=c.get("domain", ""), path=c.get("path", "/"))
+                      try:
+                          chk = self.session.get("https://contributor.stock.adobe.com/en/user/statistics/overview", timeout=20)
+                          if chk.status_code == 200 and chk.text.strip().startswith("{"):
+                              print("[OK] Adobe Stock resumed from encrypted Firebase session")
+                              return True
+                      except Exception:
+                          pass
                   with sync_playwright() as p:
                       Path("videos").mkdir(parents=True, exist_ok=True)
                       browser, ctx = create_antidetect_context(p, record_video_dir="videos")
-                      ad_saved = load_encrypted_session("adobe")
                       if ad_saved and ad_saved.get("cookies"):
                           try:
                               ctx.add_cookies(ad_saved["cookies"])
@@ -5492,8 +5510,6 @@ jobs:
                       raise RuntimeError(f"Freepik {method} {path_or_url} non-JSON HTTP {r.status_code}: {r.text[:250]}")
 
               def login(self) -> bool:
-                  if not self.email or not self.password:
-                      raise RuntimeError("FREEPIK_EMAIL or FREEPIK_PASSWORD secret is empty")
                   site_key = "6Ldd2BkuAAAAAGbqFmFzKRwRDKTkROL7UluHkcGS"
                   self.close()
                   self._pw = sync_playwright().start()
@@ -6443,6 +6459,56 @@ jobs:
               except Exception:
                   pass
 
+              ad_recent = []
+              ad_by_ct: Dict[str, Dict[str, Any]] = {}
+              try:
+                  sr = client.session.get(f"{client.BASE}/insights/sales", params={"limit": 50, "offset": 0}, timeout=20)
+                  if sr.status_code == 200 and sr.text.strip().startswith(("{", "[")):
+                      sdata = sr.json()
+                      rows = sdata if isinstance(sdata, list) else (sdata.get("sales") or sdata.get("items") or sdata.get("content") or [])
+                      for row in rows[:50]:
+                          if not isinstance(row, dict):
+                              continue
+                          mt = str(row.get("mediaType") or row.get("contentType") or row.get("type") or "PHOTO").upper()
+                          if "VECTOR" in mt or "EPS" in mt or "AI" in mt:
+                              ct_key = "VECTOR"
+                          elif "VIDEO" in mt or "FOOTAGE" in mt:
+                              ct_key = "VIDEO"
+                          elif "AUDIO" in mt or "MUSIC" in mt:
+                              ct_key = "AUDIO"
+                          elif "TEMPLATE" in mt or "PSD" in mt:
+                              ct_key = "TEMPLATE"
+                          elif "ILLUS" in mt:
+                              ct_key = "ILLUSTRATION"
+                          else:
+                              ct_key = "PHOTO"
+                          amt_raw = row.get("royalty") if row.get("royalty") is not None else row.get("amount", 0.0)
+                          if isinstance(amt_raw, dict):
+                              amt_raw = amt_raw.get("amount", 0.0)
+                          amt = round(float(amt_raw or 0.0), 2)
+                          dl = int(row.get("downloads") or row.get("count") or 1)
+                          title = str(row.get("title") or row.get("name") or f"Adobe {ct_key.title()} #{row.get('id', '')}").strip()
+                          ad_thumb = str(
+                              row.get("thumbnailUrl") or row.get("thumbnail_url") or row.get("thumbUrl")
+                              or row.get("previewUrl") or row.get("comp_url") or row.get("imageUrl") or ""
+                          ).strip()
+                          ad_recent.append({
+                              "platform": "Adobe Stock",
+                              "itemId": str(row.get("id") or row.get("mediaId") or ""),
+                              "title": title[:100],
+                              "thumbUrl": ad_thumb,
+                              "amount": amt,
+                              "downloads": dl,
+                              "date": str(row.get("date") or row.get("createdAt") or "")[:10],
+                              "mediaType": ct_key,
+                              "country": "",
+                          })
+                          b = ad_by_ct.setdefault(ct_key, {"amount": 0.0, "downloads": 0})
+                          b["amount"] = round(b["amount"] + amt, 2)
+                          b["downloads"] += dl
+              except Exception:
+                  pass
+
               return {
                   "available": round(float(avail.get("amount", 0.0)), 2),
                   "minCashout": min_cashout,
@@ -6450,6 +6516,8 @@ jobs:
                   "yearlyEarnings": round(float(year_earn.get("amount", 0.0)), 2),
                   "yearlyDownloads": int(year_dl.get("number", 0)),
                   "rejectedCount": rejected_count,
+                  "byContentType": ad_by_ct,
+                  "recentSales": ad_recent,
                   "updatedAt": now.isoformat(),
               }
 
@@ -6484,20 +6552,52 @@ jobs:
 
               # Original recent sales list with mediaType, amount, country & timestamp (HAR [96])
               recent_sales = []
+              ss_by_ct: Dict[str, Dict[str, Any]] = {}
               try:
                   rec = client.session.get(f"{client.BASE}/earnings/recent", timeout=20).json()
                   if isinstance(rec, list):
-                      for row in rec[:50]:
+                      for row in rec[:80]:
                           geo = row.get("geoip") or {}
+                          mt_raw = str(row.get("mediaType") or row.get("media_type") or "photo").upper()
+                          if "VECTOR" in mt_raw:
+                              ct_key = "VECTOR"
+                          elif "VIDEO" in mt_raw or "FOOTAGE" in mt_raw:
+                              ct_key = "VIDEO"
+                          elif "AUDIO" in mt_raw or "MUSIC" in mt_raw:
+                              ct_key = "AUDIO"
+                          elif "ILLUS" in mt_raw:
+                              ct_key = "ILLUSTRATION"
+                          else:
+                              ct_key = "PHOTO"
+                          amt = round(float(row.get("amount", 0.0)), 2)
+                          mid = str(row.get("mediaId") or row.get("media_id") or row.get("id") or "")
+                          desc = str(row.get("description") or row.get("title") or "").strip()
+                          item_title = desc[:80] if desc else (f"Shutterstock {ct_key.title()} #{mid}" if mid else f"Shutterstock {ct_key.title()} Sale")
+                          assets_obj = row.get("assets") if isinstance(row.get("assets"), dict) else {}
+                          ss_thumb = str(
+                              row.get("thumbnailUrl") or row.get("thumbUrl") or row.get("thumb")
+                              or row.get("previewUrl") or row.get("imageUrl") or row.get("smallThumb")
+                              or (assets_obj.get("small_thumb") or {}).get("url", "")
+                              or (assets_obj.get("preview") or {}).get("url", "")
+                              or ""
+                          ).strip()
+                          if not ss_thumb and mid and mid.isdigit():
+                              ss_thumb = f"https://image.shutterstock.com/display_pic_with_logo/0/{mid}/stock-photo-{mid}.jpg"
                           recent_sales.append({
                               "platform": "Shutterstock",
+                              "itemId": mid,
                               "time": row.get("time", ""),
                               "date": str(row.get("time", ""))[:10],
-                              "amount": round(float(row.get("amount", 0.0)), 2),
-                              "mediaType": str(row.get("mediaType", "photo")).upper(),
+                              "amount": amt,
+                              "downloads": 1,
+                              "mediaType": ct_key,
                               "country": geo.get("countryName", ""),
-                              "title": f"Shutterstock {str(row.get('mediaType', 'asset')).title()} Sale",
+                              "title": item_title,
+                              "thumbUrl": ss_thumb,
                           })
+                          b = ss_by_ct.setdefault(ct_key, {"amount": 0.0, "downloads": 0})
+                          b["amount"] = round(b["amount"] + amt, 2)
+                          b["downloads"] += 1
               except Exception:
                   pass
 
@@ -6524,6 +6624,7 @@ jobs:
                   "lifetimeDownloads": int(summ.get("earnings", {}).get("count", 0)),
                   "monthAggregate": round(float(agg.get("earnings", 0.0)), 2),
                   "monthlyGraph": monthly_graph,
+                  "byContentType": ss_by_ct,
                   "recentSales": recent_sales,
                   "payouts": payouts,
                   "updatedAt": now.isoformat(),
@@ -6540,18 +6641,40 @@ jobs:
               fin_sum = fin.get("financials", {}).get("summary", {})
 
               recent_sales = []
+              p5_by_ct: Dict[str, Dict[str, Any]] = {}
               for item in sales.get("items", [])[:50]:
                   created = str(item.get("createdAt", ""))
+                  mt_raw = str(item.get("mediaType") or item.get("type") or item.get("category") or "VIDEO").upper()
+                  if "MUSIC" in mt_raw or "SFX" in mt_raw or "AUDIO" in mt_raw or "SOUND" in mt_raw:
+                      ct_key = "AUDIO"
+                  elif "PHOTO" in mt_raw or "IMAGE" in mt_raw:
+                      ct_key = "PHOTO"
+                  elif "ILLUS" in mt_raw or "VECTOR" in mt_raw:
+                      ct_key = "VECTOR"
+                  elif "AE" in mt_raw or "TEMPLATE" in mt_raw or "3D" in mt_raw:
+                      ct_key = "TEMPLATE"
+                  else:
+                      ct_key = "VIDEO"
+                  amt = round(float(item.get("amount", 0.0)), 2)
+                  p5_thumb = str(
+                      item.get("thumbnail") or item.get("thumbnailUrl") or item.get("thumbUrl")
+                      or item.get("previewImage") or item.get("imageUrl") or ""
+                  ).strip()
                   recent_sales.append({
                       "platform": "Pond5",
                       "itemId": str(item.get("itemId", "")),
                       "title": str(item.get("name", "Pond5 Sale")),
-                      "amount": round(float(item.get("amount", 0.0)), 2),
+                      "thumbUrl": p5_thumb,
+                      "amount": amt,
+                      "downloads": 1,
                       "date": created[:10],
                       "time": created,
-                      "mediaType": "VIDEO",
+                      "mediaType": ct_key,
                       "country": "",
                   })
+                  b = p5_by_ct.setdefault(ct_key, {"amount": 0.0, "downloads": 0})
+                  b["amount"] = round(b["amount"] + amt, 2)
+                  b["downloads"] += 1
 
               return {
                   "balance": round(bal_map.get("total", float(fin_sum.get("accountBalance", 0.0))), 2),
@@ -6559,6 +6682,7 @@ jobs:
                   "previousMonthCarryover": round(bal_map.get("taken_over", 0.0), 2),
                   "monthEarnings": round(float(fin_sum.get("totalEarnings", 0.0)), 2),
                   "totalPayout": round(float(fin_sum.get("totalPayout", 0.0)), 2),
+                  "byContentType": p5_by_ct,
                   "recentSalesCount": len(sales.get("items", [])),
                   "recentSales": recent_sales,
                   "updatedAt": now.isoformat(),
@@ -6737,6 +6861,7 @@ jobs:
           def build_analytics(report: Dict[str, Any], now: datetime) -> None:
               # 1. Merge real recent sales across platforms
               all_sales: List[Dict[str, Any]] = []
+              all_sales.extend(report.get("adobe", {}).get("recentSales", []))
               all_sales.extend(report.get("shutterstock", {}).get("recentSales", []))
               all_sales.extend(report.get("pond5", {}).get("recentSales", []))
               all_sales.sort(key=lambda x: str(x.get("time", "")), reverse=True)
@@ -6837,10 +6962,14 @@ jobs:
               now = datetime.now(DHAKA_TZ)
               report: Dict[str, Any] = {}
               lines = [f"💰 <b>Stock Content Studio Earnings Sync</b> ({now.strftime('%Y-%m-%d %H:%M')} BDT)"]
+              sess_cache_all = (fb_get("sessionCache") or {}) if ENABLE_SESSION_CACHE else {}
+              def _has_saved_session(site_key: str) -> bool:
+                  rec = sess_cache_all.get(site_key) if isinstance(sess_cache_all, dict) else None
+                  return bool(isinstance(rec, dict) and (rec.get("blob") or rec.get("importedCookies")))
 
               adobe_email = creds.get("adobe_email") or os.getenv("ADOBE_EMAIL", "")
               adobe_pass = creds.get("adobe_password") or os.getenv("ADOBE_PASSWORD", "")
-              if adobe_email and adobe_pass:
+              if (adobe_email and adobe_pass) or _has_saved_session("adobe"):
                   try:
                       c = AdobeStockClient(
                           adobe_email,
@@ -6857,7 +6986,7 @@ jobs:
 
               ss_user = creds.get("shutterstock_user") or os.getenv("SHUTTERSTOCK_USER", "")
               ss_pass = creds.get("shutterstock_password") or os.getenv("SHUTTERSTOCK_PASSWORD", "")
-              if ss_user and ss_pass:
+              if (ss_user and ss_pass) or _has_saved_session("shutterstock"):
                   try:
                       c = ShutterstockClient(ss_user, ss_pass)
                       if c.login():
@@ -6869,7 +6998,7 @@ jobs:
 
               p5_user = creds.get("pond5_user") or os.getenv("POND5_USER", "")
               p5_pass = creds.get("pond5_password") or os.getenv("POND5_PASSWORD", "")
-              if p5_user and p5_pass:
+              if (p5_user and p5_pass) or _has_saved_session("pond5"):
                   try:
                       c = Pond5Client(p5_user, p5_pass)
                       if c.login():
@@ -6881,7 +7010,7 @@ jobs:
 
               fp_email = creds.get("freepik_email") or os.getenv("FREEPIK_EMAIL", "")
               fp_pass = creds.get("freepik_password") or os.getenv("FREEPIK_PASSWORD", "")
-              if fp_email and fp_pass:
+              if (fp_email and fp_pass) or _has_saved_session("freepik"):
                   try:
                       c = FreepikClient(fp_email, fp_pass)
                       if c.login():
@@ -6893,7 +7022,7 @@ jobs:
 
               vz_email = creds.get("vecteezy_email") or os.getenv("VECTEEZY_EMAIL", "")
               vz_pass = creds.get("vecteezy_password") or os.getenv("VECTEEZY_PASSWORD", "")
-              if vz_email and vz_pass:
+              if (vz_email and vz_pass) or _has_saved_session("vecteezy"):
                   try:
                       c = VecteezyClient(
                           vz_email,
@@ -6920,6 +7049,34 @@ jobs:
                   build_analytics(report, now)
                   report["summary"] = {"totalAvailableBalance": total_avail, "updatedAt": now.isoformat()}
                   fb_patch("earnings", report)
+                  # Per-site Content Type Breakdown
+                  ct_lines = []
+                  for skey, slabel in [("adobe", "Adobe"), ("shutterstock", "Shutterstock"), ("pond5", "Pond5"), ("freepik", "Freepik"), ("vecteezy", "Vecteezy")]:
+                      s_ct = (report.get(skey) or {}).get("byContentType") or {}
+                      parts = []
+                      for ck, cv in s_ct.items():
+                          dl = int((cv or {}).get("downloads", 0) or 0)
+                          am = float((cv or {}).get("amount", 0.0) or 0.0)
+                          if dl > 0 or am > 0:
+                              parts.append(f"{ck.upper()}: {dl} DL (${am:.2f})")
+                      if parts:
+                          ct_lines.append(f"  • <b>{slabel}</b> → " + " | ".join(parts))
+                  if ct_lines:
+                      lines.append("\n🎨 <b>Content Type Breakdown:</b>")
+                      lines.extend(ct_lines)
+
+                  # Top / Recent Sold Items (which specific content sold & how much earned)
+                  rec_all = report.get("recentSales") or []
+                  if rec_all:
+                      lines.append("\n🧾 <b>Recent Sold Content (Top 8):</b>")
+                      for rs in rec_all[:8]:
+                          r_plat = rs.get("platform", "")
+                          r_mt = str(rs.get("mediaType", "")).upper()
+                          r_title = str(rs.get("title") or rs.get("itemId") or "Asset")[:48]
+                          r_amt = float(rs.get("amount", 0.0) or 0.0)
+                          r_dt = str(rs.get("date") or "")
+                          lines.append(f"  • [{r_plat} · {r_mt}] {r_title} — <b>${r_amt:.2f}</b>" + (f" ({r_dt})" if r_dt else ""))
+
                   lines.append(f"\n📊 <b>Total Available Balance: ${total_avail:.2f}</b>")
 
               msg = "\n".join(lines)
