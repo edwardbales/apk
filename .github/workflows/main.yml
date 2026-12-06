@@ -547,7 +547,7 @@ jobs:
                 if (!srv && p.host && p.port) srv = `${proto}://${String(p.host).trim()}:${String(p.port).trim()}`;
                 if (!srv) return { disabled: true, reason: "mode = proxy but proxy host:port is empty", data };
                 if (!srv.includes("://")) srv = `${proto}://${srv}`;
-                return { disabled: false, id: "proxy", profile: { name: `Proxy (${srv})`, type: "proxy", server: srv, username: String(p.username || "").trim(), password: String(p.password || "").trim() }, data };
+                return { disabled: false, id: "proxy", type: "proxy", profile: { name: `Proxy (${srv})`, type: "proxy", server: srv, username: String(p.username || "").trim(), password: String(p.password || "").trim() }, data };
               }
               if (mode === "none" || !wantId) return { disabled: true, reason: !wantId ? "no active profile" : `mode = ${mode}`, data };
             }
@@ -820,7 +820,7 @@ jobs:
               await telegram([`🛑 <b>Stock Content Studio Blocked</b>`, "━━━━━━━━━━━━━━━━", `🧩 কারণ: <code>${esc(blockMsg)}</code>`, `🕒 ${dhakaNow()}`].join("\n"));
               process.exit(1);
             }
-            const { id, type, profile, data } = loaded;
+            const { id, profile, data } = loaded; const type = loaded.type || (profile && profile.type);
             const name = profile.name || id;
             log(`📄 Profile: "${name}"  type=${type}  id=${id}`);
             await report({ status: "running", stage: "connecting", message: `Connecting ${type} profile "${name}"...`, profileId: id, profileName: name, type });
@@ -833,8 +833,9 @@ jobs:
                 const srv = profile.server;
                 const u = profile.username;
                 const pw = profile.password;
-                const [scheme, rest] = srv.split("://");
-                const authUrl = u ? `${scheme}://${encodeURIComponent(u)}:${encodeURIComponent(pw)}@${rest}` : srv;
+                const [rawScheme, rest] = srv.split("://");
+                const curlScheme = rawScheme === "socks5" ? "socks5h" : rawScheme;
+                const authUrl = u ? `${curlScheme}://${encodeURIComponent(u)}:${encodeURIComponent(pw)}@${rest}` : `${curlScheme}://${rest}`;
                 log(`🌐 Testing Proxy: ${srv} (auth=${u ? "yes" : "no"})`);
                 const curlOut = execFileSync("curl.exe", ["-sS", "--max-time", "20", "-x", authUrl, "https://ipinfo.io/json"], { encoding: "utf8" });
                 let pInfo = {};
