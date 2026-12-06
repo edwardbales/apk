@@ -87,8 +87,32 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: 🚦 Check Auto-Schedule ON/OFF Gate
+        id: sched_gate
+        shell: pwsh
+        env:
+          FIREBASE_URL: ${{ secrets.FIREBASE_URL }}
+          FIREBASE_SECRET: ${{ secrets.FIREBASE_SECRET }}
+        run: |
+          if ("${{ github.event_name }}" -eq "schedule" -and $env:FIREBASE_URL) {
+            $base = $env:FIREBASE_URL.TrimEnd('/')
+            $u = "$base/dashboardSettings/scheduleEnabled.json"
+            if ($env:FIREBASE_SECRET) { $u = "$u?auth=$($env:FIREBASE_SECRET)" }
+            try {
+              $res = Invoke-RestMethod -Uri $u -Method Get -TimeoutSec 15
+              if ($res -eq $false -or "$res".ToLower() -eq "false") {
+                Write-Host "[SCHEDULE] Auto-Schedule is OFF in Firebase dashboardSettings. Skipping scheduled run cleanly."
+                "skip=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+                exit 0
+              }
+            } catch {
+              Write-Host "[SCHEDULE] Could not read scheduleEnabled flag; continuing as ON."
+            }
+          }
+          "skip=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
       - name: Random minute-level delay (human-like timing)
-        if: ${{ github.event.inputs.run_mode != 'vpn_test' && github.event.inputs.force_run != 'true' }}
+        if: ${{ steps.sched_gate.outputs.skip != 'true' && github.event.inputs.run_mode != 'vpn_test' && github.event.inputs.force_run != 'true' }}
         shell: bash
         run: |
           DELAY=$((RANDOM % 180 + 15))
@@ -104,15 +128,23 @@ jobs:
           python-version: "3.11"
 
       - name: Install Python & Playwright
-        if: ${{ github.event.inputs.run_mode != 'vpn_test' }}
+        if: ${{ steps.sched_gate.outputs.skip != 'true' && github.event.inputs.run_mode != 'vpn_test' }}
         shell: pwsh
         run: |
           python -m pip install --upgrade pip
           pip install requests boto3 playwright pillow paramiko
           playwright install chromium
 
+      - name: ⏱ Natural Schedule Jitter (0-15 min on cron runs only)
+        if: ${{ steps.sched_gate.outputs.skip != 'true' && github.event_name == 'schedule' }}
+        shell: pwsh
+        run: |
+          $delay = Get-Random -Minimum 0 -Maximum 900
+          Write-Host "[JITTER] Scheduled run: waiting $delay second(s) for natural timing..."
+          Start-Sleep -Seconds $delay
+
       - name: 🎬 Install ffmpeg (Telegram videos as MP4)
-        if: ${{ github.event.inputs.run_mode != 'vpn_test' }}
+        if: ${{ steps.sched_gate.outputs.skip != 'true' && github.event.inputs.run_mode != 'vpn_test' }}
         shell: pwsh
         continue-on-error: true
         run: |
@@ -153,8 +185,24 @@ jobs:
             & $ff -version | Select-Object -First 1
           }
 
+      - name: 🎨 Install Vector Converter (Ghostscript + Inkscape for AI/SVG -> EPS 10 + JPG)
+        if: ${{ steps.sched_gate.outputs.skip != 'true' && github.event.inputs.run_mode != 'vpn_test' }}
+        shell: pwsh
+        run: |
+          if (-not (Get-Command gswin64c -ErrorAction SilentlyContinue)) {
+            choco install ghostscript -y --no-progress | Out-Null
+          }
+          if (-not (Get-Command inkscape -ErrorAction SilentlyContinue)) {
+            choco install inkscape -y --no-progress | Out-Null
+          }
+          $env:Path = [System.Environment]::GetEnvironmentVariable("Path","Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path","User")
+          foreach ($dir in @("C:/Program Files/Inkscape/bin", "C:/Program Files/gs/gs*/bin")) {
+            Get-Item $dir -ErrorAction SilentlyContinue | ForEach-Object { echo $_.FullName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append }
+          }
+          pip install --quiet Pillow
+
       - name: 🎲 Randomize Machine Identity
-        if: ${{ github.event.inputs.run_mode != 'vpn_test' }}
+        if: ${{ steps.sched_gate.outputs.skip != 'true' && github.event.inputs.run_mode != 'vpn_test' }}
         shell: pwsh
         run: |
           Write-Host "============================================================"
@@ -492,7 +540,16 @@ jobs:
             const wantId = PROFILE_OVERRIDE || data.activeProfileId || "";
             if (!PROFILE_OVERRIDE) {
               const mode = String(data.mode || "none").toLowerCase();
-              if (mode === "none" || mode === "proxy" || !wantId) return { disabled: true, reason: !wantId ? "no active profile" : `mode = ${mode}`, data };
+              if (mode === "proxy") {
+                const p = data.proxy || {};
+                const proto = String(p.protocol || "http").toLowerCase().replace(/:\/\/$/, "");
+                let srv = String(p.server || "").trim();
+                if (!srv && p.host && p.port) srv = `${proto}://${String(p.host).trim()}:${String(p.port).trim()}`;
+                if (!srv) return { disabled: true, reason: "mode = proxy but proxy host:port is empty", data };
+                if (!srv.includes("://")) srv = `${proto}://${srv}`;
+                return { disabled: false, id: "proxy", profile: { name: `Proxy (${srv})`, type: "proxy", server: srv, username: String(p.username || "").trim(), password: String(p.password || "").trim() }, data };
+              }
+              if (mode === "none" || !wantId) return { disabled: true, reason: !wantId ? "no active profile" : `mode = ${mode}`, data };
             }
             const profile = profiles[wantId];
             if (!profile) throw new Error(`VPN profile "${wantId}" not found under ${VPN_PATH}/profiles (save it from the panel / app first)`);
@@ -772,7 +829,39 @@ jobs:
             try { ipBefore = await publicIp(); log(`🌍 Public IP before VPN: ${fmtIp(ipBefore)}`); } catch (e) { log(`⚠️ ${e.message}`); }
 
             try {
-              if (type === "wireguard") await connectWireGuard(profile); else await connectOpenVpn(profile);
+              if (type === "proxy") {
+                const srv = profile.server;
+                const u = profile.username;
+                const pw = profile.password;
+                const [scheme, rest] = srv.split("://");
+                const authUrl = u ? `${scheme}://${encodeURIComponent(u)}:${encodeURIComponent(pw)}@${rest}` : srv;
+                log(`🌐 Testing Proxy: ${srv} (auth=${u ? "yes" : "no"})`);
+                const curlOut = execFileSync("curl.exe", ["-sS", "--max-time", "20", "-x", authUrl, "https://ipinfo.io/json"], { encoding: "utf8" });
+                let pInfo = {};
+                try { pInfo = JSON.parse(curlOut); } catch (_) { throw new Error("Proxy returned non-JSON IP response: " + curlOut.slice(0, 140)); }
+                const pIp = String(pInfo.ip || "").trim();
+                if (!pIp) throw new Error("Proxy failed to return public IP");
+                const beforeIpStr = (ipBefore && ipBefore.ip) ? String(ipBefore.ip) : "";
+                if (beforeIpStr && pIp === beforeIpStr) throw new Error(`Proxy did not change IP (still ${pIp})`);
+                log(`🌐 Public IP via Proxy: ${pIp} (${pInfo.city || ""}, ${pInfo.country || ""}) · ${pInfo.org || ""}`);
+                await report({
+                  status: "ok",
+                  connected: true,
+                  profileId: "proxy",
+                  profileName: name,
+                  type: "proxy",
+                  ipBefore,
+                  ipAfter: pInfo,
+                  durationMs: Date.now() - started,
+                  message: `Proxy verified: ${beforeIpStr || "runner"} -> ${pIp} (${pInfo.country || ""})`,
+                });
+                log(`✅ Proxy active and verified (${beforeIpStr || "runner"} -> ${pIp}).`);
+                process.exit(0);
+              } else if (type === "wireguard") {
+                await connectWireGuard(profile);
+              } else {
+                await connectOpenVpn(profile);
+              }
             } catch (e) {
               log(`❌ ${e.message}`);
               await report({ status: "fail", stage: "connect", message: e.message.split("\n")[0], detail: e.message.slice(0, 3000), profileId: id, profileName: name, type, ipBefore, durationMs: Date.now() - started, logTail: LOG_LINES.slice(-40).join("\n") });
@@ -1447,6 +1536,134 @@ jobs:
           # ==============================================================================
           # VPN TUNNEL HELPER (OpenVPN / WireGuard via Firebase dashboardSettings/vpn)
           # ==============================================================================
+
+
+          # ==============================================================================
+          # ENCRYPTED FIREBASE SESSION PERSISTENCE (Public-Repo Safe: Zero GitHub Cache!)
+          # ==============================================================================
+          ENABLE_SESSION_CACHE = False
+
+          def _session_enc_key() -> bytes:
+              import hashlib
+              secret = (
+                  os.getenv("SESSION_ENC_KEY", "").strip()
+                  or os.getenv("FIREBASE_SECRET", "").strip()
+                  or os.getenv("TG_BOT_TOKEN", "").strip()
+                  or os.getenv("FREEPIK_PASSWORD", "").strip()
+              )
+              if not secret:
+                  return b""
+              return hashlib.sha256(("scs-enc-v1:" + secret).encode("utf-8")).digest()
+
+          def _xor_keystream(data: bytes, key: bytes, nonce: bytes) -> bytes:
+              import hashlib
+              out = bytearray(len(data))
+              blk = 0
+              pos = 0
+              while pos < len(data):
+                  ks = hashlib.sha256(key + nonce + blk.to_bytes(4, "big")).digest()
+                  n = min(len(ks), len(data) - pos)
+                  for i in range(n):
+                      out[pos + i] = data[pos + i] ^ ks[i]
+                  pos += n
+                  blk += 1
+              return bytes(out)
+
+          def save_encrypted_session(site: str, storage_state: Dict[str, Any]) -> None:
+              """Encrypt Playwright storage_state and save to Firebase sessionCache/<site>."""
+              if not ENABLE_SESSION_CACHE:
+                  return
+              import base64, hashlib, hmac, zlib
+              key = _session_enc_key()
+              if not key or not storage_state:
+                  return
+              try:
+                  raw = zlib.compress(json.dumps(storage_state, separators=(",", ":")).encode("utf-8"), 6)
+                  nonce = os.urandom(16)
+                  ct = _xor_keystream(raw, key, nonce)
+                  mac = hmac.new(key, nonce + ct, hashlib.sha256).digest()
+                  blob = base64.b64encode(nonce + mac + ct).decode("ascii")
+                  fb_patch(f"sessionCache/{site}", {
+                      "v": 1,
+                      "blob": blob,
+                      "updatedAt": datetime.now(DHAKA_TZ).isoformat(),
+                  })
+                  print(f"[SESSION] Saved encrypted {site} session to Firebase (public-repo safe)")
+              except Exception as exc:
+                  print(f"[WARN] Could not save encrypted {site} session: {exc}")
+
+          def load_encrypted_session(site: str) -> Optional[Dict[str, Any]]:
+              """Load and verify encrypted Playwright storage_state from Firebase sessionCache/<site>."""
+              if not ENABLE_SESSION_CACHE:
+                  return None
+              import base64, hashlib, hmac, zlib
+              key = _session_enc_key()
+              if not key:
+                  return None
+              try:
+                  rec = fb_get(f"sessionCache/{site}") or {}
+                  blob = rec.get("blob") if isinstance(rec, dict) else None
+                  if not blob or not isinstance(blob, str):
+                      return None
+                  packed = base64.b64decode(blob)
+                  if len(packed) < 49:
+                      return None
+                  nonce, mac, ct = packed[:16], packed[16:48], packed[48:]
+                  expected = hmac.new(key, nonce + ct, hashlib.sha256).digest()
+                  if not hmac.compare_digest(mac, expected):
+                      print(f"[WARN] {site} encrypted session MAC mismatch — will re-login cleanly")
+                      return None
+                  raw = zlib.decompress(_xor_keystream(ct, key, nonce))
+                  state = json.loads(raw.decode("utf-8"))
+                  if isinstance(state, dict) and "cookies" in state:
+                      print(f"[SESSION] Loaded encrypted {site} session from Firebase ({len(state.get('cookies', []))} cookies)")
+                      return state
+              except Exception as exc:
+                  print(f"[WARN] Could not load encrypted {site} session: {exc}")
+              return None
+
+
+          def _requests_cookies_to_state(sess: requests.Session) -> Dict[str, Any]:
+              return {
+                  "cookies": [
+                      {"name": c.name, "value": c.value, "domain": c.domain or "", "path": c.path or "/"}
+                      for c in sess.cookies
+                  ]
+              }
+
+          def load_active_proxy_from_firebase() -> Dict[str, str]:
+              """Load HTTP/HTTPS/SOCKS5 proxy from Firebase dashboardSettings/vpn/proxy when mode=='proxy' or keepProxy is True."""
+              try:
+                  vpn_cfg = fb_get("dashboardSettings/vpn") or {}
+                  mode = str(vpn_cfg.get("mode", "none")).lower().strip()
+                  keep_proxy = bool(vpn_cfg.get("keepProxy", False))
+                  p_obj = vpn_cfg.get("proxy") or {}
+                  proto = str(p_obj.get("protocol", "http")).lower().strip().rstrip(":/")
+                  p_host = str(p_obj.get("host", "")).strip()
+                  p_port = str(p_obj.get("port", "")).strip()
+                  p_server = os.getenv("PROXY_SERVER", "").strip() or str(p_obj.get("server", "")).strip()
+                  if not p_server and p_host and p_port:
+                      p_server = f"{proto}://{p_host}:{p_port}"
+                  p_user = os.getenv("PROXY_USER", "").strip() or str(p_obj.get("username", "")).strip()
+                  p_pass = os.getenv("PROXY_PASS", "").strip() or str(p_obj.get("password", "")).strip()
+                  if p_server and (mode == "proxy" or keep_proxy):
+                      raw_srv = p_server if "://" in p_server else f"{proto}://{p_server}"
+                      ACTIVE_PROXY_CFG["server"] = raw_srv
+                      if p_user:
+                          ACTIVE_PROXY_CFG["username"] = p_user
+                          ACTIVE_PROXY_CFG["password"] = p_pass
+                          scheme, rest = raw_srv.split("://", 1)
+                          from urllib.parse import quote
+                          proxy_url = f"{scheme}://{quote(p_user, safe='')}:{quote(p_pass, safe='')}@{rest}"
+                      else:
+                          proxy_url = raw_srv
+                      os.environ["HTTP_PROXY"] = proxy_url
+                      os.environ["HTTPS_PROXY"] = proxy_url
+                      print(f"[PROXY] Active proxy loaded: {raw_srv} (mode={mode}, auth={'yes' if p_user else 'no'})")
+              except Exception as px_exc:
+                  print(f"[WARN] Could not load proxy config: {px_exc}")
+              return ACTIVE_PROXY_CFG
+
           def setup_vpn_from_firebase() -> Dict[str, Any]:
               """STRICT VPN KILL-SWITCH: Automation & Earnings MUST abort immediately if VPN is off or fails to change runner IP."""
               import subprocess
@@ -1613,6 +1830,12 @@ jobs:
                   with sync_playwright() as p:
                       Path("videos").mkdir(parents=True, exist_ok=True)
                       browser, ctx = create_antidetect_context(p, record_video_dir="videos")
+                      ad_saved = load_encrypted_session("adobe")
+                      if ad_saved and ad_saved.get("cookies"):
+                          try:
+                              ctx.add_cookies(ad_saved["cookies"])
+                          except Exception:
+                              pass
                       page = ctx.new_page()
                       page.goto("https://contributor.stock.adobe.com/en", wait_until="domcontentloaded", timeout=60000)
 
@@ -1764,9 +1987,28 @@ jobs:
                   })
 
               def login(self) -> bool:
+                  # Try resuming from encrypted Firebase session first (public-repo safe)
+                  ss_saved = load_encrypted_session("shutterstock")
+                  if ss_saved and ss_saved.get("cookies"):
+                      for c in ss_saved["cookies"]:
+                          self.session.cookies.set(c["name"], c["value"], domain=c.get("domain", ""), path=c.get("path", "/"))
+                      try:
+                          chk = self.session.get(f"{self.BASE}/v2/earnings/header", timeout=20)
+                          if chk.status_code == 200:
+                              print("[OK] Shutterstock resumed from encrypted Firebase session")
+                              return True
+                      except Exception:
+                          pass
+                      print("[SESSION] Saved Shutterstock session expired — performing fresh login")
+
                   with sync_playwright() as p:
                       Path("videos").mkdir(parents=True, exist_ok=True)
                       browser, ctx = create_antidetect_context(p, record_video_dir="videos")
+                      if ss_saved and ss_saved.get("cookies"):
+                          try:
+                              ctx.add_cookies(ss_saved["cookies"])
+                          except Exception:
+                              pass
                       page = ctx.new_page()
                       try:
                           page.goto("https://submit.shutterstock.com/login?landing_page=%2Fdashboard&hl=en", wait_until="domcontentloaded", timeout=60000)
@@ -1792,6 +2034,7 @@ jobs:
                           browser.close()
                           raise
 
+                      save_encrypted_session("shutterstock", ctx.storage_state())
                       for c in ctx.cookies():
                           self.session.cookies.set(c["name"], c["value"], domain=c["domain"], path=c["path"])
                       try:
@@ -1921,6 +2164,28 @@ jobs:
                   })
 
               def login(self) -> bool:
+                  # Try resuming from encrypted Firebase session first (public-repo safe)
+                  p5_saved = load_encrypted_session("pond5")
+                  if p5_saved and p5_saved.get("cookies"):
+                      for c in p5_saved["cookies"]:
+                          self.session.cookies.set(c["name"], c["value"], domain=c.get("domain", ""), path=c.get("path", "/"))
+                      try:
+                          chk = self.session.get(f"{self.BASE}/ajax/user/balance", timeout=20)
+                          if chk.status_code == 200 and chk.text.strip().startswith("{"):
+                              if p5_saved.get("userId"):
+                                  self.user_id = str(p5_saved["userId"])
+                              if p5_saved.get("username"):
+                                  self.account_username = str(p5_saved["username"])
+                              try:
+                                  self._refresh_access_token()
+                              except Exception:
+                                  pass
+                              print("[OK] Pond5 resumed from encrypted Firebase session")
+                              return True
+                      except Exception:
+                          pass
+                      print("[SESSION] Saved Pond5 session expired — performing fresh login")
+
                   # Step 1: Direct Login API (HAR [013])
                   r = self.session.post(
                       f"{self.BASE}/ajax/user/login/",
@@ -1934,6 +2199,10 @@ jobs:
                           self.user_id = str(info["userId"])
                           self.account_username = info.get("username", self.username)
                           self._refresh_access_token()
+                          st = _requests_cookies_to_state(self.session)
+                          st["userId"] = self.user_id
+                          st["username"] = self.account_username
+                          save_encrypted_session("pond5", st)
                           return True
 
                   # Fallback via Playwright if DataDome challenges direct POST
@@ -2176,6 +2445,12 @@ jobs:
                   self._pw = sync_playwright().start()
                   Path("videos").mkdir(parents=True, exist_ok=True)
                   self._browser, self._ctx = create_antidetect_context(self._pw, record_video_dir="videos")
+                  saved_state = load_encrypted_session("freepik")
+                  if saved_state and saved_state.get("cookies"):
+                      try:
+                          self._ctx.add_cookies(saved_state["cookies"])
+                      except Exception:
+                          pass
                   self._page = self._ctx.new_page()
                   page = self._page
                   global BROWSERLEAKS_SHOWN, LAST_ACCOUNT_SCREENSHOT
@@ -2187,6 +2462,29 @@ jobs:
                               BROWSERLEAKS_SHOWN = True
                           except Exception as bl_exc:
                               print(f"[WARN] browserleaks.com/ip step skipped: {bl_exc}")
+                      if saved_state:
+                          try:
+                              page.goto(f"{self.BASE}/dashboard", wait_until="domcontentloaded", timeout=45000)
+                              page.wait_for_timeout(3000)
+                              udata = self._xhr("GET", "/xhr/user")
+                              uobj = (udata.get("data") if isinstance(udata, dict) else None) or udata
+                              uid = str((uobj or {}).get("id") or (uobj or {}).get("user_id") or "")
+                              if uid:
+                                  self.user_id = uid
+                                  for c in self._ctx.cookies():
+                                      self.session.cookies.set(c["name"], c["value"], domain=c["domain"], path=c["path"])
+                                  save_encrypted_session("freepik", self._ctx.storage_state())
+                                  try:
+                                      shot = Path("videos") / f"freepik-account-{int(time.time())}.png"
+                                      page.screenshot(path=str(shot), full_page=False)
+                                      if shot.exists() and shot.stat().st_size > 1000:
+                                          LAST_ACCOUNT_SCREENSHOT = shot
+                                  except Exception:
+                                      pass
+                                  print(f"[OK] Freepik/Magnific resumed from encrypted Firebase session (user_id={self.user_id})")
+                                  return True
+                          except Exception as resume_exc:
+                              print(f"[SESSION] Saved Freepik session expired ({resume_exc}) — performing fresh login")
                       page.goto("https://www.magnific.com/log-in?client_id=magnific_contributor&lang=en", wait_until="domcontentloaded", timeout=60000)
                       page.wait_for_timeout(4000)
 
@@ -2255,6 +2553,7 @@ jobs:
                           udata = self._xhr("GET", "/xhr/user")
                           uobj = (udata.get("data") if isinstance(udata, dict) else None) or udata
                           self.user_id = str((uobj or {}).get("id") or (uobj or {}).get("user_id") or "")
+                      save_encrypted_session("freepik", self._ctx.storage_state())
                       print(f"[OK] Freepik/Magnific logged in (user_id={self.user_id})")
                       try:
                           shot = Path("videos") / f"freepik-account-{int(time.time())}.png"
@@ -2372,6 +2671,20 @@ jobs:
                   })
 
               def login(self) -> bool:
+                  # Try resuming from encrypted Firebase session first (skips 2FA OTP when active)
+                  vz_saved = load_encrypted_session("vecteezy")
+                  if vz_saved and vz_saved.get("cookies"):
+                      for c in vz_saved["cookies"]:
+                          self.session.cookies.set(c["name"], c["value"], domain=c.get("domain", ""), path=c.get("path", "/"))
+                      try:
+                          chk = self.session.get(f"{self.BASE}/finance/account_summaries", timeout=20)
+                          if chk.status_code == 200:
+                              print("[OK] Vecteezy resumed from encrypted Firebase session")
+                              return True
+                      except Exception:
+                          pass
+                      print("[SESSION] Saved Vecteezy session expired — performing fresh login")
+
                   # Step 1: Direct API Login (HAR [0001])
                   r = self.session.post(
                       f"{self.BASE}/session",
@@ -2389,7 +2702,10 @@ jobs:
                           if r2.status_code not in (200, 201):
                               return False
                   check = self.session.get(f"{self.BASE}/finance/account_summaries", timeout=20)
-                  return check.status_code == 200
+                  if check.status_code == 200:
+                      save_encrypted_session("vecteezy", _requests_cookies_to_state(self.session))
+                      return True
+                  return False
 
               def upload_and_submit(self, file_path: Path, title: str, keywords: List[str]) -> Dict[str, Any]:
                   # SFTP upload if credentials provided (web /portfolio/upload was 503 during HAR capture)
@@ -2408,6 +2724,340 @@ jobs:
 
 
           # ==============================================================================
+
+          # ==============================================================================
+          # AUTO VECTOR CONVERTER (Illustrator CC .ai / .svg / .eps -> EPS 10 + 3000px RGB JPG)
+          # ==============================================================================
+          def _find_inkscape() -> Optional[str]:
+              import shutil
+              for cand in ("inkscape", "inkscape.exe", r"C:\Program Files\Inkscape\bin\inkscape.exe"):
+                  found = shutil.which(cand) or (cand if Path(cand).exists() else None)
+                  if found:
+                      return found
+              return None
+
+          def _find_gs() -> Optional[str]:
+              import shutil, glob
+              for cand in ("gswin64c", "gswin64c.exe", "gs"):
+                  found = shutil.which(cand)
+                  if found:
+                      return found
+              for p in sorted(glob.glob(r"C:\Program Files\gs\gs*\bin\gswin64c.exe"), reverse=True):
+                  if Path(p).exists():
+                      return p
+              return None
+
+          def prepare_vector_package(local_file: Path, item: Dict[str, Any]) -> Path:
+              """
+              If local_file is .ai / .svg / .eps and autoConvertVector is enabled (default True):
+                1. Downloads paired previewUrl (if uploaded via Smart Archive Import).
+                2. Converts Illustrator CC (.ai) or .svg -> Universal EPS 10 (<stem>.eps) accepted by Adobe, Shutterstock, Freepik, Pond5 & Vecteezy.
+                3. Generates a crisp 3000px RGB JPG preview (<stem>.jpg, 300 DPI, Q95) for sites requiring JPG pairs (Freepik, Pond5).
+              """
+              import shutil, subprocess
+              ext = local_file.suffix.lower()
+              if ext not in (".ai", ".svg", ".eps"):
+                  return local_file
+
+              # Download user-provided previewUrl if present
+              prev_url = str(item.get("previewUrl") or "").strip()
+              jpg_path = local_file.with_suffix(".jpg")
+              if prev_url and not jpg_path.exists():
+                  try:
+                      r2_download(prev_url, jpg_path)
+                      print(f"  [VEC] Downloaded paired JPG preview: {jpg_path.name}")
+                  except Exception as exc:
+                      print(f"  [WARN] Could not download paired previewUrl: {exc}")
+
+              if item.get("autoConvertVector") is False:
+                  return local_file
+
+              inkscape_bin = _find_inkscape()
+              gs_bin = _find_gs()
+              out_eps = local_file.with_suffix(".eps")
+
+              # Step 1: Pure-Vector Expand + Outline (Text-to-Path & Stroke-to-Path, ZERO Rasterization) -> Universal EPS 10
+              if ext in (".ai", ".svg", ".eps"):
+                  converted = False
+                  target_eps = out_eps if ext in (".ai", ".svg") else local_file.with_name(local_file.stem + "_outlined.eps")
+                  if inkscape_bin:
+                      # 1a. Full pure-vector Expand + Outline via Inkscape CLI actions (--export-ignore-filters prevents rasterization!)
+                      try:
+                          actions_str = (
+                              f"select-all:all;object-to-path;object-stroke-to-path;"
+                              f"export-type:eps;export-ps-level:2;export-text-to-path;export-ignore-filters;"
+                              f"export-filename:{target_eps};export-do"
+                          )
+                          subprocess.run(
+                              [inkscape_bin, str(local_file), f"--actions={actions_str}"],
+                              check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120,
+                          )
+                          if target_eps.exists() and target_eps.stat().st_size > 1000:
+                              converted = True
+                              print(f"  [VEC] Pure-Vector Expand+Outline -> Universal EPS 10 ({target_eps.name}, {target_eps.stat().st_size} bytes, zero-raster)")
+                      except Exception as exc:
+                          print(f"  [WARN] Inkscape full expand actions fallback: {exc}")
+
+                      # 1b. Fallback: Text-to-Path + Ignore Filters (still 100% pure vector, zero rasterization)
+                      if not converted:
+                          try:
+                              subprocess.run(
+                                  [
+                                      inkscape_bin, str(local_file),
+                                      "--export-type=eps", "--export-ps-level=2",
+                                      "--export-text-to-path", "--export-ignore-filters",
+                                      f"--export-filename={target_eps}",
+                                  ],
+                                  check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120,
+                              )
+                              if target_eps.exists() and target_eps.stat().st_size > 1000:
+                                  converted = True
+                                  print(f"  [VEC] Text-to-Path pure-vector EPS 10 ({target_eps.name}, zero-raster)")
+                          except Exception as exc:
+                              print(f"  [WARN] Inkscape EPS export failed: {exc}")
+
+                  if not converted and gs_bin and ext == ".ai":
+                      try:
+                          subprocess.run(
+                              [gs_bin, "-dBATCH", "-dNOPAUSE", "-dNOCACHE", "-dNoOutputFonts", "-sDEVICE=eps2write", f"-sOutputFile={target_eps}", str(local_file)],
+                              check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120,
+                          )
+                          if target_eps.exists() and target_eps.stat().st_size > 1000:
+                              converted = True
+                              print(f"  [VEC] Ghostscript outlined EPS ({target_eps.name}, NoOutputFonts)")
+                      except Exception as exc:
+                          print(f"  [WARN] Ghostscript EPS conversion failed: {exc}")
+
+                  if converted:
+                      if target_eps != out_eps:
+                          shutil.move(str(target_eps), str(out_eps))
+                      local_file = out_eps
+
+              # Step 2: Generate High-Res 3000px RGB JPG Preview (for Freepik, Pond5, etc.)
+              if not jpg_path.exists():
+                  if inkscape_bin:
+                      try:
+                          tmp_png = local_file.with_suffix(".preview_tmp.png")
+                          subprocess.run(
+                              [inkscape_bin, str(local_file), "--export-type=png", "--export-width=3000", "--export-background=#ffffff", "--export-background-opacity=1.0", f"--export-filename={tmp_png}"],
+                              check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120,
+                          )
+                          if tmp_png.exists() and tmp_png.stat().st_size > 1000:
+                              from PIL import Image
+                              with Image.open(tmp_png) as im:
+                                  im.convert("RGB").save(jpg_path, format="JPEG", quality=95, subsampling=0, dpi=(300, 300))
+                              tmp_png.unlink(missing_ok=True)
+                              print(f"  [VEC] Generated 3000px RGB JPG preview: {jpg_path.name} ({jpg_path.stat().st_size} bytes)")
+                      except Exception as exc:
+                          print(f"  [WARN] Inkscape JPG preview failed: {exc}")
+                  if not jpg_path.exists() and gs_bin:
+                      try:
+                          subprocess.run(
+                              [gs_bin, "-dSAFER", "-dBATCH", "-dNOPAUSE", "-dEPSCrop", "-sDEVICE=jpeg", "-r300", "-dJPEGQ=95", f"-sOutputFile={jpg_path}", str(local_file)],
+                              check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120,
+                          )
+                          if jpg_path.exists() and jpg_path.stat().st_size > 1000:
+                              print(f"  [VEC] Generated 300 DPI JPG preview via Ghostscript: {jpg_path.name}")
+                      except Exception as exc:
+                          print(f"  [WARN] Ghostscript JPG preview failed: {exc}")
+
+              # Step 3: Universal Microstock Compliance Check (Shutterstock / Vecteezy / Adobe >= 4 MP, < 45 MB)
+              try:
+                  # 3a. Verify EPS file size (< 45 MB universal safe limit for Adobe 45MB, Vecteezy 50MB, Freepik 80MB, Shutterstock 100MB)
+                  eps_mb = local_file.stat().st_size / (1024 * 1024)
+                  if eps_mb > 45.0:
+                      print(f"  [WARN] Vector EPS is {eps_mb:.1f} MB (exceeds Adobe 45 MB / Vecteezy 50 MB safe limit)")
+                  else:
+                      print(f"  [VEC] Universal EPS size OK: {eps_mb:.2f} MB (safe for Adobe/Shutterstock/Vecteezy/Freepik)")
+
+                  # 3b. Verify JPG preview is >= 4.2 MP (min 2050x2050px) and < 40 MB RGB for Shutterstock/Vecteezy/Freepik
+                  if jpg_path.exists():
+                      from PIL import Image
+                      with Image.open(jpg_path) as im:
+                          w, h = im.size
+                          mp = (w * h) / 1_000_000.0
+                          if mp < 4.2:
+                              import math
+                              scale = math.sqrt(4.5 / max(mp, 0.01))
+                              nw, nh = int(round(w * scale)), int(round(h * scale))
+                              im = im.convert("RGB").resize((nw, nh), Image.LANCZOS)
+                              im.save(jpg_path, format="JPEG", quality=95, subsampling=0, dpi=(300, 300))
+                              print(f"  [VEC] Upscaled JPG preview {w}x{h} ({mp:.2f} MP) -> {nw}x{nh} ({(nw*nh)/1e6:.2f} MP) to pass 4MP min")
+                          # Compress slightly only if > 40 MB
+                          jpg_mb = jpg_path.stat().st_size / (1024 * 1024)
+                          if jpg_mb > 40.0:
+                              im.convert("RGB").save(jpg_path, format="JPEG", quality=88, optimize=True, dpi=(300, 300))
+                              jpg_mb = jpg_path.stat().st_size / (1024 * 1024)
+                          print(f"  [VEC] Universal JPG preview OK: {im.size[0]}x{im.size[1]} ({(im.size[0]*im.size[1])/1e6:.2f} MP, {jpg_mb:.2f} MB)")
+              except Exception as chk_exc:
+                  print(f"  [WARN] Vector compliance check skipped: {chk_exc}")
+
+              return local_file
+
+
+
+          CATEGORY_SITE_MAP = {
+              "illustrations":  {"adobe": "10432", "ss": ["23"]},
+              "abstract":       {"adobe": "10432", "ss": ["0"]},
+              "backgrounds":    {"adobe": "10432", "ss": ["3"]},
+              "business":       {"adobe": "3",     "ss": ["4"]},
+              "holidays":       {"adobe": "4",     "ss": ["8"]},
+              "technology":     {"adobe": "20",    "ss": ["16"]},
+              "nature":         {"adobe": "5",     "ss": ["12"]},
+              "food":           {"adobe": "7",     "ss": ["6"]},
+              "people":         {"adobe": "13",    "ss": ["13"]},
+              "education":      {"adobe": "18",    "ss": ["5"]},
+              "architecture":   {"adobe": "2",     "ss": ["2"]},
+              "animals":        {"adobe": "1",     "ss": ["1"]},
+              "health":         {"adobe": "19",    "ss": ["7"]},
+              "sports":         {"adobe": "19",    "ss": ["18"]},
+              "transportation": {"adobe": "21",    "ss": ["0"]},
+          }
+
+          def auto_generate_metadata_if_missing(local_file: Path, qname: str, item_id: str, item: Dict[str, Any]) -> Tuple[str, str, List[str]]:
+              """If keywords are empty, auto-generate SEO title, description & 45-49 keywords using official Gemini API with multi-key rotation."""
+              title = str(item.get("title") or "").strip()
+              desc = str(item.get("description") or "").strip()
+              raw_kw = item.get("keywords") or []
+              keywords = [str(k).strip() for k in (raw_kw.split(",") if isinstance(raw_kw, str) else raw_kw) if str(k).strip()]
+              if keywords and title:
+                  return title, desc or title, keywords[:49]
+
+              keys_raw = os.getenv("GEMINI_API_KEYS", "") or os.getenv("GEMINI_API_KEY", "")
+              if not keys_raw:
+                  try:
+                      ai_cfg = fb_get("dashboardSettings/ai") or {}
+                      keys_raw = str(ai_cfg.get("geminiKeys") or "")
+                  except Exception:
+                      keys_raw = ""
+              keys = [k.strip() for k in re.split(r"[,\n]+", keys_raw) if k.strip()]
+              if not keys:
+                  return title or local_file.stem, desc or title or local_file.stem, keywords
+
+              import base64
+              b64_img = ""
+              jpg_cand = local_file.with_suffix(".jpg")
+              img_src = jpg_cand if jpg_cand.exists() else (local_file if local_file.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp") else None)
+              if img_src and img_src.exists():
+                  try:
+                      from PIL import Image
+                      import io
+                      with Image.open(img_src) as im:
+                          im = im.convert("RGB")
+                          im.thumbnail((768, 768))
+                          buf = io.BytesIO()
+                          im.save(buf, format="JPEG", quality=85)
+                          b64_img = base64.b64encode(buf.getvalue()).decode("ascii")
+                  except Exception:
+                      pass
+
+              prompt = (
+                  f"You are a microstock SEO expert for Adobe Stock, Shutterstock, Freepik & Pond5. "
+                  f"Analyze this {item.get('contentType', 'STOCK')} asset (filename: '{local_file.name}') and return ONLY valid JSON with: "
+                  f"title (50-140 chars, commercial English, no brand names), description (1-2 sentences), keywords (array of 45-49 ranked SEO keywords), and category (one exact key from: illustrations, abstract, backgrounds, business, holidays, technology, nature, food, people, education, architecture, animals, health, sports, transportation)."
+              )
+              parts: List[Dict[str, Any]] = [{"text": prompt}]
+              if b64_img:
+                  parts.append({"inline_data": {"mime_type": "image/jpeg", "data": b64_img}})
+
+              global _GEMINI_KEY_CURSOR
+              start_idx = _GEMINI_KEY_CURSOR % len(keys)
+              ordered_keys = [( (start_idx + step) % len(keys) + 1, keys[(start_idx + step) % len(keys)] ) for step in range(len(keys))]
+              for idx, key in ordered_keys:
+                  try:
+                      r = requests.post(
+                          f"https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-lite-latest:generateContent?key={key}",
+                          json={"contents": [{"parts": parts}], "generationConfig": {"temperature": 0.35, "responseMimeType": "application/json"}},
+                          timeout=45,
+                      )
+                      if r.status_code in (429, 403):
+                          print(f"  [AI] Gemini key #{idx} hit HTTP {r.status_code}, rotating to next key...")
+                          continue
+                      if r.status_code != 200:
+                          continue
+                      txt = r.json().get("candidates", [{}])[0].get("content", {}).get("parts", [{}])[0].get("text", "")
+                      txt = re.sub(r"^```json\s*|```$", "", txt.strip(), flags=re.I)
+                      parsed = json.loads(txt)
+                      new_title = title or str(parsed.get("title") or local_file.stem)[:200]
+                      new_desc = desc or str(parsed.get("description") or new_title)
+                      new_kw = keywords or [str(k).strip() for k in (parsed.get("keywords") or []) if str(k).strip()][:49]
+                      cat_key = str(parsed.get("category") or item.get("category") or "illustrations").lower().strip()
+                      cm = CATEGORY_SITE_MAP.get(cat_key, CATEGORY_SITE_MAP["illustrations"])
+                      ss_cats = list(cm["ss"])
+                      if str(item.get("contentType", "")).upper() == "VECTOR" and "23" not in ss_cats:
+                          ss_cats.append("23")
+                      item["adobeCategory"] = cm["adobe"]
+                      item["shutterstockCategories"] = ss_cats
+                      if new_kw:
+                          fb_patch(f"{qname}/{item_id}", {"title": new_title, "description": new_desc, "keywords": new_kw, "category": cat_key, "adobeCategory": cm["adobe"], "shutterstockCategories": ss_cats})
+                          print(f"  [AI] Auto-generated metadata via Gemini key #{idx}: {len(new_kw)} keywords, category={cat_key} (Adobe={cm['adobe']}, SS={ss_cats})")
+                          return new_title, new_desc, new_kw
+                  except Exception as ai_exc:
+                      print(f"  [WARN] Gemini key #{idx} failed: {ai_exc}")
+              return title or local_file.stem, desc or title or local_file.stem, keywords
+
+
+
+
+          # ==============================================================================
+          # TRADEMARK & BANNED WORD CLEANER (Microstock Rejection Guard)
+          # ==============================================================================
+          BANNED_TRADEMARKS = {
+              "nike", "adidas", "puma", "reebok", "apple", "iphone", "ipad", "macbook", "airpods",
+              "samsung", "galaxy", "disney", "marvel", "pixar", "pokemon", "nintendo", "playstation",
+              "xbox", "coca-cola", "coca cola", "pepsi", "starbucks", "mcdonalds", "gucci", "prada",
+              "louis vuitton", "chanel", "rolex", "ferrari", "lamborghini", "porsche", "tesla",
+              "mercedes", "bmw", "audi", "google", "youtube", "facebook", "instagram", "tiktok",
+              "whatsapp", "netflix", "spotify", "amazon", "adobe", "photoshop", "illustrator",
+              "shutterstock", "freepik", "vecteezy", "pond5", "royalty free", "copyright", "trademark",
+          }
+
+          def sanitize_trademarks(title: str, desc: str, keywords: List[str]) -> Tuple[str, str, List[str]]:
+              def _clean_text(s: str) -> str:
+                  out = str(s or "")
+                  for term in BANNED_TRADEMARKS:
+                      out = re.sub(rf"\b{re.escape(term)}\b", "", out, flags=re.I)
+                  return re.sub(r"\s{2,}", " ", out).strip(" ,.-")
+
+              c_title = _clean_text(title)[:200]
+              c_desc = _clean_text(desc)
+              seen = set()
+              c_kw: List[str] = []
+              for k in (keywords or []):
+                  ks = _clean_text(k).lower()
+                  if not ks or ks in BANNED_TRADEMARKS or ks in seen:
+                      continue
+                  seen.add(ks)
+                  c_kw.append(ks)
+                  if len(c_kw) >= 49:
+                      break
+              return c_title or title, c_desc or c_title, c_kw
+
+
+          def apply_seo_filename(local_file: Path, title: str) -> Path:
+              """Rename messy filename (e.g. 'Poster 6 (1).eps') to clean SEO slug from title, keeping paired .jpg preview in sync."""
+              if not title or not local_file.exists():
+                  return local_file
+              slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")
+              slug = re.sub(r"-{2,}", "-", slug)[:64].strip("-")
+              if len(slug) < 4:
+                  return local_file
+              new_main = local_file.with_name(slug + local_file.suffix.lower())
+              if new_main == local_file:
+                  return local_file
+              old_jpg = local_file.with_suffix(".jpg")
+              try:
+                  local_file.rename(new_main)
+                  if old_jpg.exists() and old_jpg != new_main:
+                      new_jpg = new_main.with_suffix(".jpg")
+                      if new_jpg != old_jpg:
+                          old_jpg.rename(new_jpg)
+                  print(f"  [SEO] Renamed upload file -> {new_main.name}")
+                  return new_main
+              except Exception as exc:
+                  print(f"  [WARN] SEO rename skipped: {exc}")
+                  return local_file
+
           # MAIN QUEUE ORCHESTRATOR
           # ==============================================================================
           def is_due_now(item: Dict[str, Any]) -> bool:
@@ -2437,6 +3087,13 @@ jobs:
                       "ip": os.getenv("VPN_PUBLIC_IP", "active"),
                       "profile": os.getenv("VPN_PROFILE_NAME", ""),
                   }
+              if os.getenv("GITHUB_EVENT_NAME", "").strip().lower() == "schedule":
+                  try:
+                      if fb_get("dashboardSettings/scheduleEnabled") is False:
+                          print("[SCHEDULE] Auto-Schedule is OFF in Firebase dashboardSettings. Skipping scheduled run cleanly.")
+                          return
+                  except Exception:
+                      pass
               if os.getenv("RUN_MODE", "automation").strip().lower() == "vpn_test":
                   send_telegram(f"🛡️ <b>Stock Content Studio VPN Test</b>\nMode: {vpn_res.get('mode')}\nIP: <code>{vpn_res.get('ip', 'direct')}</code> ({vpn_res.get('country', '')})")
                   print("[INFO] VPN test completed; exiting without upload.")
@@ -2452,7 +3109,9 @@ jobs:
                   for item_id, item in data.items():
                       if not isinstance(item, dict):
                           continue
-                      if str(item.get("status", "")).lower() != target_status:
+                      st_low = str(item.get("status", "")).lower()
+                      is_retryable_partial = (st_low == "partial_failed" and int(item.get("retryCount", 0) or 0) < 3)
+                      if st_low != target_status and not is_retryable_partial:
                           continue
                       if CONTENT_FILTER and CONTENT_FILTER not in str(item.get("contentType", "")).lower():
                           continue
@@ -2478,16 +3137,40 @@ jobs:
                       send_telegram(idle_msg)
                   return
 
-              # Prioritize pinned items first (oldest pin first), then FIFO by createdAt
-              items_to_process.sort(
-                  key=lambda tup: (
-                      0 if tup[2].get("pinned") else 1,
-                      int(tup[2].get("pinnedAt") or tup[2].get("createdAt") or 0),
-                  )
+              # Prioritize pinned items first, then Auto Mix Mode (round-robin across Vector/Photo/Video/Template/Audio)
+              pinned_items = sorted(
+                  [t for t in items_to_process if t[2].get("pinned")],
+                  key=lambda tup: int(tup[2].get("pinnedAt") or tup[2].get("createdAt") or 0),
               )
-              # Daily cap: process up to MAX_FILES_PER_RUN (default 5) files per run
-              if MAX_FILES_PER_RUN > 0:
-                  items_to_process = items_to_process[:MAX_FILES_PER_RUN]
+              regular_items = sorted(
+                  [t for t in items_to_process if not t[2].get("pinned")],
+                  key=lambda tup: int(tup[2].get("createdAt") or 0),
+              )
+              buckets: Dict[str, List[Tuple[str, str, Dict[str, Any]]]] = defaultdict(list)
+              for t in regular_items:
+                  ct_key = str(t[2].get("contentType") or "PHOTO").upper()
+                  buckets[ct_key].append(t)
+              mixed_regular: List[Tuple[str, str, Dict[str, Any]]] = []
+              bucket_keys = list(buckets.keys())
+              while any(buckets[k] for k in bucket_keys):
+                  for k in bucket_keys:
+                      if buckets[k]:
+                          mixed_regular.append(buckets[k].pop(0))
+              items_to_process = pinned_items + mixed_regular
+              # Dynamic Daily Batch Limit from Firebase dashboardSettings/dailyLimit (fallback to MAX_FILES_PER_RUN=5)
+              eff_limit = MAX_FILES_PER_RUN
+              try:
+                  fb_lim = fb_get("dashboardSettings/dailyLimit")
+                  if isinstance(fb_lim, (int, float)) and 1 <= int(fb_lim) <= 30:
+                      eff_limit = int(fb_lim)
+                  elif isinstance(fb_lim, dict) and fb_lim.get("limit"):
+                      eff_limit = max(1, min(30, int(fb_lim["limit"])))
+              except Exception:
+                  pass
+              if eff_limit > 0:
+                  items_to_process = items_to_process[:eff_limit]
+              print(f"[LIMIT] Active Daily Batch Limit: {eff_limit} file(s)/run")
+              print(f"[MIX] Batch types: {[str(x[2].get('contentType','ASSET')).upper() for x in items_to_process]}")
               print(f"[INFO] Selected {len(items_to_process)} file(s) for this daily run (limit={MAX_FILES_PER_RUN}).")
 
               # Lazy-init clients only for needed platforms
@@ -2555,13 +3238,18 @@ jobs:
                   print(f"[RUN] Processing {qname}/{item_id}: {filename} -> {targets}")
                   fb_patch(f"{qname}/{item_id}", {"status": "processing", "startedAt": datetime.now(DHAKA_TZ).isoformat()})
 
-                  site_results: Dict[str, Any] = {}
+                  prev_sr = item.get("siteResults")
+                  site_results: Dict[str, Any] = dict(prev_sr) if isinstance(prev_sr, dict) else {}
                   all_ok = True
 
                   with tempfile.TemporaryDirectory() as tmpdir:
                       local_file = Path(tmpdir) / filename
                       try:
                           r2_download(file_url, local_file)
+                          local_file = prepare_vector_package(local_file, item)
+                          title, desc, keywords = auto_generate_metadata_if_missing(local_file, qname, item_id, item)
+                          title, desc, keywords = sanitize_trademarks(title, desc, keywords)
+                          local_file = apply_seo_filename(local_file, title)
                       except Exception as exc:
                           fb_patch(f"{qname}/{item_id}", {"status": "failed", "error": f"R2 download failed: {exc}"})
                           send_telegram(f"❌ <b>R2 Download Failed</b>\nFile: {filename}\nError: {exc}")
@@ -2569,6 +3257,9 @@ jobs:
 
                       for site in targets:
                           if site not in ("adobe", "shutterstock", "pond5", "freepik", "vecteezy"):
+                              continue
+                          if isinstance(site_results.get(site), dict) and site_results[site].get("status") == "submitted":
+                              print(f"  [SKIP] {site}: already submitted earlier (Smart Partial Retry)")
                               continue
                           try:
                               client = get_client(site)
@@ -2600,6 +3291,7 @@ jobs:
                       fb_patch(f"{qname}/{item_id}", {
                           "status": final_status,
                           "siteResults": site_results,
+                          "retryCount": int(item.get("retryCount", 0) or 0) + (0 if all_ok else 1),
                           "completedAt": datetime.now(DHAKA_TZ).isoformat(),
                       })
 
@@ -3313,6 +4005,134 @@ jobs:
           # ==============================================================================
           # VPN TUNNEL HELPER (OpenVPN / WireGuard via Firebase dashboardSettings/vpn)
           # ==============================================================================
+
+
+          # ==============================================================================
+          # ENCRYPTED FIREBASE SESSION PERSISTENCE (Public-Repo Safe: Zero GitHub Cache!)
+          # ==============================================================================
+          ENABLE_SESSION_CACHE = False
+
+          def _session_enc_key() -> bytes:
+              import hashlib
+              secret = (
+                  os.getenv("SESSION_ENC_KEY", "").strip()
+                  or os.getenv("FIREBASE_SECRET", "").strip()
+                  or os.getenv("TG_BOT_TOKEN", "").strip()
+                  or os.getenv("FREEPIK_PASSWORD", "").strip()
+              )
+              if not secret:
+                  return b""
+              return hashlib.sha256(("scs-enc-v1:" + secret).encode("utf-8")).digest()
+
+          def _xor_keystream(data: bytes, key: bytes, nonce: bytes) -> bytes:
+              import hashlib
+              out = bytearray(len(data))
+              blk = 0
+              pos = 0
+              while pos < len(data):
+                  ks = hashlib.sha256(key + nonce + blk.to_bytes(4, "big")).digest()
+                  n = min(len(ks), len(data) - pos)
+                  for i in range(n):
+                      out[pos + i] = data[pos + i] ^ ks[i]
+                  pos += n
+                  blk += 1
+              return bytes(out)
+
+          def save_encrypted_session(site: str, storage_state: Dict[str, Any]) -> None:
+              """Encrypt Playwright storage_state and save to Firebase sessionCache/<site>."""
+              if not ENABLE_SESSION_CACHE:
+                  return
+              import base64, hashlib, hmac, zlib
+              key = _session_enc_key()
+              if not key or not storage_state:
+                  return
+              try:
+                  raw = zlib.compress(json.dumps(storage_state, separators=(",", ":")).encode("utf-8"), 6)
+                  nonce = os.urandom(16)
+                  ct = _xor_keystream(raw, key, nonce)
+                  mac = hmac.new(key, nonce + ct, hashlib.sha256).digest()
+                  blob = base64.b64encode(nonce + mac + ct).decode("ascii")
+                  fb_patch(f"sessionCache/{site}", {
+                      "v": 1,
+                      "blob": blob,
+                      "updatedAt": datetime.now(DHAKA_TZ).isoformat(),
+                  })
+                  print(f"[SESSION] Saved encrypted {site} session to Firebase (public-repo safe)")
+              except Exception as exc:
+                  print(f"[WARN] Could not save encrypted {site} session: {exc}")
+
+          def load_encrypted_session(site: str) -> Optional[Dict[str, Any]]:
+              """Load and verify encrypted Playwright storage_state from Firebase sessionCache/<site>."""
+              if not ENABLE_SESSION_CACHE:
+                  return None
+              import base64, hashlib, hmac, zlib
+              key = _session_enc_key()
+              if not key:
+                  return None
+              try:
+                  rec = fb_get(f"sessionCache/{site}") or {}
+                  blob = rec.get("blob") if isinstance(rec, dict) else None
+                  if not blob or not isinstance(blob, str):
+                      return None
+                  packed = base64.b64decode(blob)
+                  if len(packed) < 49:
+                      return None
+                  nonce, mac, ct = packed[:16], packed[16:48], packed[48:]
+                  expected = hmac.new(key, nonce + ct, hashlib.sha256).digest()
+                  if not hmac.compare_digest(mac, expected):
+                      print(f"[WARN] {site} encrypted session MAC mismatch — will re-login cleanly")
+                      return None
+                  raw = zlib.decompress(_xor_keystream(ct, key, nonce))
+                  state = json.loads(raw.decode("utf-8"))
+                  if isinstance(state, dict) and "cookies" in state:
+                      print(f"[SESSION] Loaded encrypted {site} session from Firebase ({len(state.get('cookies', []))} cookies)")
+                      return state
+              except Exception as exc:
+                  print(f"[WARN] Could not load encrypted {site} session: {exc}")
+              return None
+
+
+          def _requests_cookies_to_state(sess: requests.Session) -> Dict[str, Any]:
+              return {
+                  "cookies": [
+                      {"name": c.name, "value": c.value, "domain": c.domain or "", "path": c.path or "/"}
+                      for c in sess.cookies
+                  ]
+              }
+
+          def load_active_proxy_from_firebase() -> Dict[str, str]:
+              """Load HTTP/HTTPS/SOCKS5 proxy from Firebase dashboardSettings/vpn/proxy when mode=='proxy' or keepProxy is True."""
+              try:
+                  vpn_cfg = fb_get("dashboardSettings/vpn") or {}
+                  mode = str(vpn_cfg.get("mode", "none")).lower().strip()
+                  keep_proxy = bool(vpn_cfg.get("keepProxy", False))
+                  p_obj = vpn_cfg.get("proxy") or {}
+                  proto = str(p_obj.get("protocol", "http")).lower().strip().rstrip(":/")
+                  p_host = str(p_obj.get("host", "")).strip()
+                  p_port = str(p_obj.get("port", "")).strip()
+                  p_server = os.getenv("PROXY_SERVER", "").strip() or str(p_obj.get("server", "")).strip()
+                  if not p_server and p_host and p_port:
+                      p_server = f"{proto}://{p_host}:{p_port}"
+                  p_user = os.getenv("PROXY_USER", "").strip() or str(p_obj.get("username", "")).strip()
+                  p_pass = os.getenv("PROXY_PASS", "").strip() or str(p_obj.get("password", "")).strip()
+                  if p_server and (mode == "proxy" or keep_proxy):
+                      raw_srv = p_server if "://" in p_server else f"{proto}://{p_server}"
+                      ACTIVE_PROXY_CFG["server"] = raw_srv
+                      if p_user:
+                          ACTIVE_PROXY_CFG["username"] = p_user
+                          ACTIVE_PROXY_CFG["password"] = p_pass
+                          scheme, rest = raw_srv.split("://", 1)
+                          from urllib.parse import quote
+                          proxy_url = f"{scheme}://{quote(p_user, safe='')}:{quote(p_pass, safe='')}@{rest}"
+                      else:
+                          proxy_url = raw_srv
+                      os.environ["HTTP_PROXY"] = proxy_url
+                      os.environ["HTTPS_PROXY"] = proxy_url
+                      print(f"[PROXY] Active proxy loaded: {raw_srv} (mode={mode}, auth={'yes' if p_user else 'no'})")
+              except Exception as px_exc:
+                  print(f"[WARN] Could not load proxy config: {px_exc}")
+              return ACTIVE_PROXY_CFG
+
           def setup_vpn_from_firebase() -> Dict[str, Any]:
               """STRICT VPN KILL-SWITCH: Automation & Earnings MUST abort immediately if VPN is off or fails to change runner IP."""
               import subprocess
@@ -3479,6 +4299,12 @@ jobs:
                   with sync_playwright() as p:
                       Path("videos").mkdir(parents=True, exist_ok=True)
                       browser, ctx = create_antidetect_context(p, record_video_dir="videos")
+                      ad_saved = load_encrypted_session("adobe")
+                      if ad_saved and ad_saved.get("cookies"):
+                          try:
+                              ctx.add_cookies(ad_saved["cookies"])
+                          except Exception:
+                              pass
                       page = ctx.new_page()
                       page.goto("https://contributor.stock.adobe.com/en", wait_until="domcontentloaded", timeout=60000)
 
@@ -3630,9 +4456,28 @@ jobs:
                   })
 
               def login(self) -> bool:
+                  # Try resuming from encrypted Firebase session first (public-repo safe)
+                  ss_saved = load_encrypted_session("shutterstock")
+                  if ss_saved and ss_saved.get("cookies"):
+                      for c in ss_saved["cookies"]:
+                          self.session.cookies.set(c["name"], c["value"], domain=c.get("domain", ""), path=c.get("path", "/"))
+                      try:
+                          chk = self.session.get(f"{self.BASE}/v2/earnings/header", timeout=20)
+                          if chk.status_code == 200:
+                              print("[OK] Shutterstock resumed from encrypted Firebase session")
+                              return True
+                      except Exception:
+                          pass
+                      print("[SESSION] Saved Shutterstock session expired — performing fresh login")
+
                   with sync_playwright() as p:
                       Path("videos").mkdir(parents=True, exist_ok=True)
                       browser, ctx = create_antidetect_context(p, record_video_dir="videos")
+                      if ss_saved and ss_saved.get("cookies"):
+                          try:
+                              ctx.add_cookies(ss_saved["cookies"])
+                          except Exception:
+                              pass
                       page = ctx.new_page()
                       try:
                           page.goto("https://submit.shutterstock.com/login?landing_page=%2Fdashboard&hl=en", wait_until="domcontentloaded", timeout=60000)
@@ -3658,6 +4503,7 @@ jobs:
                           browser.close()
                           raise
 
+                      save_encrypted_session("shutterstock", ctx.storage_state())
                       for c in ctx.cookies():
                           self.session.cookies.set(c["name"], c["value"], domain=c["domain"], path=c["path"])
                       try:
@@ -3787,6 +4633,28 @@ jobs:
                   })
 
               def login(self) -> bool:
+                  # Try resuming from encrypted Firebase session first (public-repo safe)
+                  p5_saved = load_encrypted_session("pond5")
+                  if p5_saved and p5_saved.get("cookies"):
+                      for c in p5_saved["cookies"]:
+                          self.session.cookies.set(c["name"], c["value"], domain=c.get("domain", ""), path=c.get("path", "/"))
+                      try:
+                          chk = self.session.get(f"{self.BASE}/ajax/user/balance", timeout=20)
+                          if chk.status_code == 200 and chk.text.strip().startswith("{"):
+                              if p5_saved.get("userId"):
+                                  self.user_id = str(p5_saved["userId"])
+                              if p5_saved.get("username"):
+                                  self.account_username = str(p5_saved["username"])
+                              try:
+                                  self._refresh_access_token()
+                              except Exception:
+                                  pass
+                              print("[OK] Pond5 resumed from encrypted Firebase session")
+                              return True
+                      except Exception:
+                          pass
+                      print("[SESSION] Saved Pond5 session expired — performing fresh login")
+
                   # Step 1: Direct Login API (HAR [013])
                   r = self.session.post(
                       f"{self.BASE}/ajax/user/login/",
@@ -3800,6 +4668,10 @@ jobs:
                           self.user_id = str(info["userId"])
                           self.account_username = info.get("username", self.username)
                           self._refresh_access_token()
+                          st = _requests_cookies_to_state(self.session)
+                          st["userId"] = self.user_id
+                          st["username"] = self.account_username
+                          save_encrypted_session("pond5", st)
                           return True
 
                   # Fallback via Playwright if DataDome challenges direct POST
@@ -4042,6 +4914,12 @@ jobs:
                   self._pw = sync_playwright().start()
                   Path("videos").mkdir(parents=True, exist_ok=True)
                   self._browser, self._ctx = create_antidetect_context(self._pw, record_video_dir="videos")
+                  saved_state = load_encrypted_session("freepik")
+                  if saved_state and saved_state.get("cookies"):
+                      try:
+                          self._ctx.add_cookies(saved_state["cookies"])
+                      except Exception:
+                          pass
                   self._page = self._ctx.new_page()
                   page = self._page
                   global BROWSERLEAKS_SHOWN, LAST_ACCOUNT_SCREENSHOT
@@ -4053,6 +4931,29 @@ jobs:
                               BROWSERLEAKS_SHOWN = True
                           except Exception as bl_exc:
                               print(f"[WARN] browserleaks.com/ip step skipped: {bl_exc}")
+                      if saved_state:
+                          try:
+                              page.goto(f"{self.BASE}/dashboard", wait_until="domcontentloaded", timeout=45000)
+                              page.wait_for_timeout(3000)
+                              udata = self._xhr("GET", "/xhr/user")
+                              uobj = (udata.get("data") if isinstance(udata, dict) else None) or udata
+                              uid = str((uobj or {}).get("id") or (uobj or {}).get("user_id") or "")
+                              if uid:
+                                  self.user_id = uid
+                                  for c in self._ctx.cookies():
+                                      self.session.cookies.set(c["name"], c["value"], domain=c["domain"], path=c["path"])
+                                  save_encrypted_session("freepik", self._ctx.storage_state())
+                                  try:
+                                      shot = Path("videos") / f"freepik-account-{int(time.time())}.png"
+                                      page.screenshot(path=str(shot), full_page=False)
+                                      if shot.exists() and shot.stat().st_size > 1000:
+                                          LAST_ACCOUNT_SCREENSHOT = shot
+                                  except Exception:
+                                      pass
+                                  print(f"[OK] Freepik/Magnific resumed from encrypted Firebase session (user_id={self.user_id})")
+                                  return True
+                          except Exception as resume_exc:
+                              print(f"[SESSION] Saved Freepik session expired ({resume_exc}) — performing fresh login")
                       page.goto("https://www.magnific.com/log-in?client_id=magnific_contributor&lang=en", wait_until="domcontentloaded", timeout=60000)
                       page.wait_for_timeout(4000)
 
@@ -4121,6 +5022,7 @@ jobs:
                           udata = self._xhr("GET", "/xhr/user")
                           uobj = (udata.get("data") if isinstance(udata, dict) else None) or udata
                           self.user_id = str((uobj or {}).get("id") or (uobj or {}).get("user_id") or "")
+                      save_encrypted_session("freepik", self._ctx.storage_state())
                       print(f"[OK] Freepik/Magnific logged in (user_id={self.user_id})")
                       try:
                           shot = Path("videos") / f"freepik-account-{int(time.time())}.png"
@@ -4238,6 +5140,20 @@ jobs:
                   })
 
               def login(self) -> bool:
+                  # Try resuming from encrypted Firebase session first (skips 2FA OTP when active)
+                  vz_saved = load_encrypted_session("vecteezy")
+                  if vz_saved and vz_saved.get("cookies"):
+                      for c in vz_saved["cookies"]:
+                          self.session.cookies.set(c["name"], c["value"], domain=c.get("domain", ""), path=c.get("path", "/"))
+                      try:
+                          chk = self.session.get(f"{self.BASE}/finance/account_summaries", timeout=20)
+                          if chk.status_code == 200:
+                              print("[OK] Vecteezy resumed from encrypted Firebase session")
+                              return True
+                      except Exception:
+                          pass
+                      print("[SESSION] Saved Vecteezy session expired — performing fresh login")
+
                   # Step 1: Direct API Login (HAR [0001])
                   r = self.session.post(
                       f"{self.BASE}/session",
@@ -4255,7 +5171,10 @@ jobs:
                           if r2.status_code not in (200, 201):
                               return False
                   check = self.session.get(f"{self.BASE}/finance/account_summaries", timeout=20)
-                  return check.status_code == 200
+                  if check.status_code == 200:
+                      save_encrypted_session("vecteezy", _requests_cookies_to_state(self.session))
+                      return True
+                  return False
 
               def upload_and_submit(self, file_path: Path, title: str, keywords: List[str]) -> Dict[str, Any]:
                   # SFTP upload if credentials provided (web /portfolio/upload was 503 during HAR capture)
@@ -4271,6 +5190,643 @@ jobs:
                   sftp.close()
                   transport.close()
                   return {"status": "uploaded_sftp", "id": file_path.name}
+
+
+          # ==============================================================================
+
+          # ==============================================================================
+          # AUTO VECTOR CONVERTER (Illustrator CC .ai / .svg / .eps -> EPS 10 + 3000px RGB JPG)
+          # ==============================================================================
+          def _find_inkscape() -> Optional[str]:
+              import shutil
+              for cand in ("inkscape", "inkscape.exe", r"C:\Program Files\Inkscape\bin\inkscape.exe"):
+                  found = shutil.which(cand) or (cand if Path(cand).exists() else None)
+                  if found:
+                      return found
+              return None
+
+          def _find_gs() -> Optional[str]:
+              import shutil, glob
+              for cand in ("gswin64c", "gswin64c.exe", "gs"):
+                  found = shutil.which(cand)
+                  if found:
+                      return found
+              for p in sorted(glob.glob(r"C:\Program Files\gs\gs*\bin\gswin64c.exe"), reverse=True):
+                  if Path(p).exists():
+                      return p
+              return None
+
+          def prepare_vector_package(local_file: Path, item: Dict[str, Any]) -> Path:
+              """
+              If local_file is .ai / .svg / .eps and autoConvertVector is enabled (default True):
+                1. Downloads paired previewUrl (if uploaded via Smart Archive Import).
+                2. Converts Illustrator CC (.ai) or .svg -> Universal EPS 10 (<stem>.eps) accepted by Adobe, Shutterstock, Freepik, Pond5 & Vecteezy.
+                3. Generates a crisp 3000px RGB JPG preview (<stem>.jpg, 300 DPI, Q95) for sites requiring JPG pairs (Freepik, Pond5).
+              """
+              import shutil, subprocess
+              ext = local_file.suffix.lower()
+              if ext not in (".ai", ".svg", ".eps"):
+                  return local_file
+
+              # Download user-provided previewUrl if present
+              prev_url = str(item.get("previewUrl") or "").strip()
+              jpg_path = local_file.with_suffix(".jpg")
+              if prev_url and not jpg_path.exists():
+                  try:
+                      r2_download(prev_url, jpg_path)
+                      print(f"  [VEC] Downloaded paired JPG preview: {jpg_path.name}")
+                  except Exception as exc:
+                      print(f"  [WARN] Could not download paired previewUrl: {exc}")
+
+              if item.get("autoConvertVector") is False:
+                  return local_file
+
+              inkscape_bin = _find_inkscape()
+              gs_bin = _find_gs()
+              out_eps = local_file.with_suffix(".eps")
+
+              # Step 1: Pure-Vector Expand + Outline (Text-to-Path & Stroke-to-Path, ZERO Rasterization) -> Universal EPS 10
+              if ext in (".ai", ".svg", ".eps"):
+                  converted = False
+                  target_eps = out_eps if ext in (".ai", ".svg") else local_file.with_name(local_file.stem + "_outlined.eps")
+                  if inkscape_bin:
+                      # 1a. Full pure-vector Expand + Outline via Inkscape CLI actions (--export-ignore-filters prevents rasterization!)
+                      try:
+                          actions_str = (
+                              f"select-all:all;object-to-path;object-stroke-to-path;"
+                              f"export-type:eps;export-ps-level:2;export-text-to-path;export-ignore-filters;"
+                              f"export-filename:{target_eps};export-do"
+                          )
+                          subprocess.run(
+                              [inkscape_bin, str(local_file), f"--actions={actions_str}"],
+                              check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120,
+                          )
+                          if target_eps.exists() and target_eps.stat().st_size > 1000:
+                              converted = True
+                              print(f"  [VEC] Pure-Vector Expand+Outline -> Universal EPS 10 ({target_eps.name}, {target_eps.stat().st_size} bytes, zero-raster)")
+                      except Exception as exc:
+                          print(f"  [WARN] Inkscape full expand actions fallback: {exc}")
+
+                      # 1b. Fallback: Text-to-Path + Ignore Filters (still 100% pure vector, zero rasterization)
+                      if not converted:
+                          try:
+                              subprocess.run(
+                                  [
+                                      inkscape_bin, str(local_file),
+                                      "--export-type=eps", "--export-ps-level=2",
+                                      "--export-text-to-path", "--export-ignore-filters",
+                                      f"--export-filename={target_eps}",
+                                  ],
+                                  check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120,
+                              )
+                              if target_eps.exists() and target_eps.stat().st_size > 1000:
+                                  converted = True
+                                  print(f"  [VEC] Text-to-Path pure-vector EPS 10 ({target_eps.name}, zero-raster)")
+                          except Exception as exc:
+                              print(f"  [WARN] Inkscape EPS export failed: {exc}")
+
+                  if not converted and gs_bin and ext == ".ai":
+                      try:
+                          subprocess.run(
+                              [gs_bin, "-dBATCH", "-dNOPAUSE", "-dNOCACHE", "-dNoOutputFonts", "-sDEVICE=eps2write", f"-sOutputFile={target_eps}", str(local_file)],
+                              check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120,
+                          )
+                          if target_eps.exists() and target_eps.stat().st_size > 1000:
+                              converted = True
+                              print(f"  [VEC] Ghostscript outlined EPS ({target_eps.name}, NoOutputFonts)")
+                      except Exception as exc:
+                          print(f"  [WARN] Ghostscript EPS conversion failed: {exc}")
+
+                  if converted:
+                      if target_eps != out_eps:
+                          shutil.move(str(target_eps), str(out_eps))
+                      local_file = out_eps
+
+              # Step 2: Generate High-Res 3000px RGB JPG Preview (for Freepik, Pond5, etc.)
+              if not jpg_path.exists():
+                  if inkscape_bin:
+                      try:
+                          tmp_png = local_file.with_suffix(".preview_tmp.png")
+                          subprocess.run(
+                              [inkscape_bin, str(local_file), "--export-type=png", "--export-width=3000", "--export-background=#ffffff", "--export-background-opacity=1.0", f"--export-filename={tmp_png}"],
+                              check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120,
+                          )
+                          if tmp_png.exists() and tmp_png.stat().st_size > 1000:
+                              from PIL import Image
+                              with Image.open(tmp_png) as im:
+                                  im.convert("RGB").save(jpg_path, format="JPEG", quality=95, subsampling=0, dpi=(300, 300))
+                              tmp_png.unlink(missing_ok=True)
+                              print(f"  [VEC] Generated 3000px RGB JPG preview: {jpg_path.name} ({jpg_path.stat().st_size} bytes)")
+                      except Exception as exc:
+                          print(f"  [WARN] Inkscape JPG preview failed: {exc}")
+                  if not jpg_path.exists() and gs_bin:
+                      try:
+                          subprocess.run(
+                              [gs_bin, "-dSAFER", "-dBATCH", "-dNOPAUSE", "-dEPSCrop", "-sDEVICE=jpeg", "-r300", "-dJPEGQ=95", f"-sOutputFile={jpg_path}", str(local_file)],
+                              check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120,
+                          )
+                          if jpg_path.exists() and jpg_path.stat().st_size > 1000:
+                              print(f"  [VEC] Generated 300 DPI JPG preview via Ghostscript: {jpg_path.name}")
+                      except Exception as exc:
+                          print(f"  [WARN] Ghostscript JPG preview failed: {exc}")
+
+              # Step 3: Universal Microstock Compliance Check (Shutterstock / Vecteezy / Adobe >= 4 MP, < 45 MB)
+              try:
+                  # 3a. Verify EPS file size (< 45 MB universal safe limit for Adobe 45MB, Vecteezy 50MB, Freepik 80MB, Shutterstock 100MB)
+                  eps_mb = local_file.stat().st_size / (1024 * 1024)
+                  if eps_mb > 45.0:
+                      print(f"  [WARN] Vector EPS is {eps_mb:.1f} MB (exceeds Adobe 45 MB / Vecteezy 50 MB safe limit)")
+                  else:
+                      print(f"  [VEC] Universal EPS size OK: {eps_mb:.2f} MB (safe for Adobe/Shutterstock/Vecteezy/Freepik)")
+
+                  # 3b. Verify JPG preview is >= 4.2 MP (min 2050x2050px) and < 40 MB RGB for Shutterstock/Vecteezy/Freepik
+                  if jpg_path.exists():
+                      from PIL import Image
+                      with Image.open(jpg_path) as im:
+                          w, h = im.size
+                          mp = (w * h) / 1_000_000.0
+                          if mp < 4.2:
+                              import math
+                              scale = math.sqrt(4.5 / max(mp, 0.01))
+                              nw, nh = int(round(w * scale)), int(round(h * scale))
+                              im = im.convert("RGB").resize((nw, nh), Image.LANCZOS)
+                              im.save(jpg_path, format="JPEG", quality=95, subsampling=0, dpi=(300, 300))
+                              print(f"  [VEC] Upscaled JPG preview {w}x{h} ({mp:.2f} MP) -> {nw}x{nh} ({(nw*nh)/1e6:.2f} MP) to pass 4MP min")
+                          # Compress slightly only if > 40 MB
+                          jpg_mb = jpg_path.stat().st_size / (1024 * 1024)
+                          if jpg_mb > 40.0:
+                              im.convert("RGB").save(jpg_path, format="JPEG", quality=88, optimize=True, dpi=(300, 300))
+                              jpg_mb = jpg_path.stat().st_size / (1024 * 1024)
+                          print(f"  [VEC] Universal JPG preview OK: {im.size[0]}x{im.size[1]} ({(im.size[0]*im.size[1])/1e6:.2f} MP, {jpg_mb:.2f} MB)")
+              except Exception as chk_exc:
+                  print(f"  [WARN] Vector compliance check skipped: {chk_exc}")
+
+              return local_file
+
+
+
+          CATEGORY_SITE_MAP = {
+              "illustrations":  {"adobe": "10432", "ss": ["23"]},
+              "abstract":       {"adobe": "10432", "ss": ["0"]},
+              "backgrounds":    {"adobe": "10432", "ss": ["3"]},
+              "business":       {"adobe": "3",     "ss": ["4"]},
+              "holidays":       {"adobe": "4",     "ss": ["8"]},
+              "technology":     {"adobe": "20",    "ss": ["16"]},
+              "nature":         {"adobe": "5",     "ss": ["12"]},
+              "food":           {"adobe": "7",     "ss": ["6"]},
+              "people":         {"adobe": "13",    "ss": ["13"]},
+              "education":      {"adobe": "18",    "ss": ["5"]},
+              "architecture":   {"adobe": "2",     "ss": ["2"]},
+              "animals":        {"adobe": "1",     "ss": ["1"]},
+              "health":         {"adobe": "19",    "ss": ["7"]},
+              "sports":         {"adobe": "19",    "ss": ["18"]},
+              "transportation": {"adobe": "21",    "ss": ["0"]},
+          }
+
+          def auto_generate_metadata_if_missing(local_file: Path, qname: str, item_id: str, item: Dict[str, Any]) -> Tuple[str, str, List[str]]:
+              """If keywords are empty, auto-generate SEO title, description & 45-49 keywords using official Gemini API with multi-key rotation."""
+              title = str(item.get("title") or "").strip()
+              desc = str(item.get("description") or "").strip()
+              raw_kw = item.get("keywords") or []
+              keywords = [str(k).strip() for k in (raw_kw.split(",") if isinstance(raw_kw, str) else raw_kw) if str(k).strip()]
+              if keywords and title:
+                  return title, desc or title, keywords[:49]
+
+              keys_raw = os.getenv("GEMINI_API_KEYS", "") or os.getenv("GEMINI_API_KEY", "")
+              if not keys_raw:
+                  try:
+                      ai_cfg = fb_get("dashboardSettings/ai") or {}
+                      keys_raw = str(ai_cfg.get("geminiKeys") or "")
+                  except Exception:
+                      keys_raw = ""
+              keys = [k.strip() for k in re.split(r"[,\n]+", keys_raw) if k.strip()]
+              if not keys:
+                  return title or local_file.stem, desc or title or local_file.stem, keywords
+
+              import base64
+              b64_img = ""
+              jpg_cand = local_file.with_suffix(".jpg")
+              img_src = jpg_cand if jpg_cand.exists() else (local_file if local_file.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp") else None)
+              if img_src and img_src.exists():
+                  try:
+                      from PIL import Image
+                      import io
+                      with Image.open(img_src) as im:
+                          im = im.convert("RGB")
+                          im.thumbnail((768, 768))
+                          buf = io.BytesIO()
+                          im.save(buf, format="JPEG", quality=85)
+                          b64_img = base64.b64encode(buf.getvalue()).decode("ascii")
+                  except Exception:
+                      pass
+
+              prompt = (
+                  f"You are a microstock SEO expert for Adobe Stock, Shutterstock, Freepik & Pond5. "
+                  f"Analyze this {item.get('contentType', 'STOCK')} asset (filename: '{local_file.name}') and return ONLY valid JSON with: "
+                  f"title (50-140 chars, commercial English, no brand names), description (1-2 sentences), keywords (array of 45-49 ranked SEO keywords), and category (one exact key from: illustrations, abstract, backgrounds, business, holidays, technology, nature, food, people, education, architecture, animals, health, sports, transportation)."
+              )
+              parts: List[Dict[str, Any]] = [{"text": prompt}]
+              if b64_img:
+                  parts.append({"inline_data": {"mime_type": "image/jpeg", "data": b64_img}})
+
+              global _GEMINI_KEY_CURSOR
+              start_idx = _GEMINI_KEY_CURSOR % len(keys)
+              ordered_keys = [( (start_idx + step) % len(keys) + 1, keys[(start_idx + step) % len(keys)] ) for step in range(len(keys))]
+              for idx, key in ordered_keys:
+                  try:
+                      r = requests.post(
+                          f"https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-lite-latest:generateContent?key={key}",
+                          json={"contents": [{"parts": parts}], "generationConfig": {"temperature": 0.35, "responseMimeType": "application/json"}},
+                          timeout=45,
+                      )
+                      if r.status_code in (429, 403):
+                          print(f"  [AI] Gemini key #{idx} hit HTTP {r.status_code}, rotating to next key...")
+                          continue
+                      if r.status_code != 200:
+                          continue
+                      txt = r.json().get("candidates", [{}])[0].get("content", {}).get("parts", [{}])[0].get("text", "")
+                      txt = re.sub(r"^```json\s*|```$", "", txt.strip(), flags=re.I)
+                      parsed = json.loads(txt)
+                      new_title = title or str(parsed.get("title") or local_file.stem)[:200]
+                      new_desc = desc or str(parsed.get("description") or new_title)
+                      new_kw = keywords or [str(k).strip() for k in (parsed.get("keywords") or []) if str(k).strip()][:49]
+                      cat_key = str(parsed.get("category") or item.get("category") or "illustrations").lower().strip()
+                      cm = CATEGORY_SITE_MAP.get(cat_key, CATEGORY_SITE_MAP["illustrations"])
+                      ss_cats = list(cm["ss"])
+                      if str(item.get("contentType", "")).upper() == "VECTOR" and "23" not in ss_cats:
+                          ss_cats.append("23")
+                      item["adobeCategory"] = cm["adobe"]
+                      item["shutterstockCategories"] = ss_cats
+                      if new_kw:
+                          fb_patch(f"{qname}/{item_id}", {"title": new_title, "description": new_desc, "keywords": new_kw, "category": cat_key, "adobeCategory": cm["adobe"], "shutterstockCategories": ss_cats})
+                          print(f"  [AI] Auto-generated metadata via Gemini key #{idx}: {len(new_kw)} keywords, category={cat_key} (Adobe={cm['adobe']}, SS={ss_cats})")
+                          return new_title, new_desc, new_kw
+                  except Exception as ai_exc:
+                      print(f"  [WARN] Gemini key #{idx} failed: {ai_exc}")
+              return title or local_file.stem, desc or title or local_file.stem, keywords
+
+
+
+
+          # ==============================================================================
+          # TRADEMARK & BANNED WORD CLEANER (Microstock Rejection Guard)
+          # ==============================================================================
+          BANNED_TRADEMARKS = {
+              "nike", "adidas", "puma", "reebok", "apple", "iphone", "ipad", "macbook", "airpods",
+              "samsung", "galaxy", "disney", "marvel", "pixar", "pokemon", "nintendo", "playstation",
+              "xbox", "coca-cola", "coca cola", "pepsi", "starbucks", "mcdonalds", "gucci", "prada",
+              "louis vuitton", "chanel", "rolex", "ferrari", "lamborghini", "porsche", "tesla",
+              "mercedes", "bmw", "audi", "google", "youtube", "facebook", "instagram", "tiktok",
+              "whatsapp", "netflix", "spotify", "amazon", "adobe", "photoshop", "illustrator",
+              "shutterstock", "freepik", "vecteezy", "pond5", "royalty free", "copyright", "trademark",
+          }
+
+          def sanitize_trademarks(title: str, desc: str, keywords: List[str]) -> Tuple[str, str, List[str]]:
+              def _clean_text(s: str) -> str:
+                  out = str(s or "")
+                  for term in BANNED_TRADEMARKS:
+                      out = re.sub(rf"\b{re.escape(term)}\b", "", out, flags=re.I)
+                  return re.sub(r"\s{2,}", " ", out).strip(" ,.-")
+
+              c_title = _clean_text(title)[:200]
+              c_desc = _clean_text(desc)
+              seen = set()
+              c_kw: List[str] = []
+              for k in (keywords or []):
+                  ks = _clean_text(k).lower()
+                  if not ks or ks in BANNED_TRADEMARKS or ks in seen:
+                      continue
+                  seen.add(ks)
+                  c_kw.append(ks)
+                  if len(c_kw) >= 49:
+                      break
+              return c_title or title, c_desc or c_title, c_kw
+
+
+          def apply_seo_filename(local_file: Path, title: str) -> Path:
+              """Rename messy filename (e.g. 'Poster 6 (1).eps') to clean SEO slug from title, keeping paired .jpg preview in sync."""
+              if not title or not local_file.exists():
+                  return local_file
+              slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")
+              slug = re.sub(r"-{2,}", "-", slug)[:64].strip("-")
+              if len(slug) < 4:
+                  return local_file
+              new_main = local_file.with_name(slug + local_file.suffix.lower())
+              if new_main == local_file:
+                  return local_file
+              old_jpg = local_file.with_suffix(".jpg")
+              try:
+                  local_file.rename(new_main)
+                  if old_jpg.exists() and old_jpg != new_main:
+                      new_jpg = new_main.with_suffix(".jpg")
+                      if new_jpg != old_jpg:
+                          old_jpg.rename(new_jpg)
+                  print(f"  [SEO] Renamed upload file -> {new_main.name}")
+                  return new_main
+              except Exception as exc:
+                  print(f"  [WARN] SEO rename skipped: {exc}")
+                  return local_file
+
+          # MAIN QUEUE ORCHESTRATOR
+          # ==============================================================================
+          def is_due_now(item: Dict[str, Any]) -> bool:
+              sched = item.get("scheduledDate") or item.get("scheduleTime")
+              if not sched:
+                  return True
+              try:
+                  dt = datetime.fromisoformat(str(sched).replace("Z", "+00:00"))
+                  if dt.tzinfo is None:
+                      dt = dt.replace(tzinfo=DHAKA_TZ)
+                  return datetime.now(DHAKA_TZ) >= dt
+              except Exception:
+                  return True
+
+
+          def main() -> None:
+              run_started = time.time()
+              if os.getenv("SKIP_VPN_SETUP", "").lower() != "true":
+                  vpn_res = setup_vpn_from_firebase()
+              else:
+                  if os.getenv("VPN_ACTIVE", "") != "1":
+                      msg = "STRICT VPN GUARD: VPN_ACTIVE is not 1 — aborting so real IP is never used."
+                      send_telegram(f"🛑 <b>Stock Content Studio Blocked</b>\n{msg}")
+                      raise RuntimeError(msg)
+                  vpn_res = {
+                      "mode": os.getenv("VPN_TYPE", "vpn"),
+                      "ip": os.getenv("VPN_PUBLIC_IP", "active"),
+                      "profile": os.getenv("VPN_PROFILE_NAME", ""),
+                  }
+              if os.getenv("GITHUB_EVENT_NAME", "").strip().lower() == "schedule":
+                  try:
+                      if fb_get("dashboardSettings/scheduleEnabled") is False:
+                          print("[SCHEDULE] Auto-Schedule is OFF in Firebase dashboardSettings. Skipping scheduled run cleanly.")
+                          return
+                  except Exception:
+                      pass
+              if os.getenv("RUN_MODE", "automation").strip().lower() == "vpn_test":
+                  send_telegram(f"🛡️ <b>Stock Content Studio VPN Test</b>\nMode: {vpn_res.get('mode')}\nIP: <code>{vpn_res.get('ip', 'direct')}</code> ({vpn_res.get('country', '')})")
+                  print("[INFO] VPN test completed; exiting without upload.")
+                  return
+              creds = load_creds()
+              queues = [("stockQueue", "pending")]
+              items_to_process: List[Tuple[str, str, Dict[str, Any]]] = []
+
+              for qname, target_status in queues:
+                  data = fb_get(qname) or {}
+                  if not isinstance(data, dict):
+                      continue
+                  for item_id, item in data.items():
+                      if not isinstance(item, dict):
+                          continue
+                      st_low = str(item.get("status", "")).lower()
+                      is_retryable_partial = (st_low == "partial_failed" and int(item.get("retryCount", 0) or 0) < 3)
+                      if st_low != target_status and not is_retryable_partial:
+                          continue
+                      if CONTENT_FILTER and CONTENT_FILTER not in str(item.get("contentType", "")).lower():
+                          continue
+                      if not is_due_now(item):
+                          continue
+                      items_to_process.append((qname, item_id, item))
+
+              if not items_to_process:
+                  print("[INFO] No due pending items found in Firebase queues.")
+                  idle_msg = (
+                      f"ℹ️ <b>আজ কোনো আপলোড হয়নি</b>\n"
+                      f"━━━━━━━━━━━━━━━━\n"
+                      f"👋 {get_dhaka_greeting()}।\n"
+                      f"📁 প্রজেক্ট: Automation Hub\n"
+                      f"🔐 VPN IP: <code>{vpn_res.get('ip', 'active')}</code> ({vpn_res.get('mode', 'vpn')})\n"
+                      f"📝 কারণ: কিউতে এই মুহূর্তে কোনো pending ফাইল নেই।\n"
+                      f"🕒 সময়: {fmt_dhaka_now()}"
+                  )
+                  proof_vid = record_session_proof_video()
+                  if proof_vid and proof_vid.exists():
+                      send_telegram_media(proof_vid, idle_msg)
+                  else:
+                      send_telegram(idle_msg)
+                  return
+
+              # Prioritize pinned items first, then Auto Mix Mode (round-robin across Vector/Photo/Video/Template/Audio)
+              pinned_items = sorted(
+                  [t for t in items_to_process if t[2].get("pinned")],
+                  key=lambda tup: int(tup[2].get("pinnedAt") or tup[2].get("createdAt") or 0),
+              )
+              regular_items = sorted(
+                  [t for t in items_to_process if not t[2].get("pinned")],
+                  key=lambda tup: int(tup[2].get("createdAt") or 0),
+              )
+              buckets: Dict[str, List[Tuple[str, str, Dict[str, Any]]]] = defaultdict(list)
+              for t in regular_items:
+                  ct_key = str(t[2].get("contentType") or "PHOTO").upper()
+                  buckets[ct_key].append(t)
+              mixed_regular: List[Tuple[str, str, Dict[str, Any]]] = []
+              bucket_keys = list(buckets.keys())
+              while any(buckets[k] for k in bucket_keys):
+                  for k in bucket_keys:
+                      if buckets[k]:
+                          mixed_regular.append(buckets[k].pop(0))
+              items_to_process = pinned_items + mixed_regular
+              # Dynamic Daily Batch Limit from Firebase dashboardSettings/dailyLimit (fallback to MAX_FILES_PER_RUN=5)
+              eff_limit = MAX_FILES_PER_RUN
+              try:
+                  fb_lim = fb_get("dashboardSettings/dailyLimit")
+                  if isinstance(fb_lim, (int, float)) and 1 <= int(fb_lim) <= 30:
+                      eff_limit = int(fb_lim)
+                  elif isinstance(fb_lim, dict) and fb_lim.get("limit"):
+                      eff_limit = max(1, min(30, int(fb_lim["limit"])))
+              except Exception:
+                  pass
+              if eff_limit > 0:
+                  items_to_process = items_to_process[:eff_limit]
+              print(f"[LIMIT] Active Daily Batch Limit: {eff_limit} file(s)/run")
+              print(f"[MIX] Batch types: {[str(x[2].get('contentType','ASSET')).upper() for x in items_to_process]}")
+              print(f"[INFO] Selected {len(items_to_process)} file(s) for this daily run (limit={MAX_FILES_PER_RUN}).")
+
+              # Lazy-init clients only for needed platforms
+              clients: Dict[str, Any] = {}
+
+              def get_client(site: str) -> Any:
+                  if site in clients:
+                      return clients[site]
+                  if site == "adobe":
+                      c = AdobeStockClient(
+                          creds.get("adobe_email") or os.getenv("ADOBE_EMAIL", ""),
+                          creds.get("adobe_password") or os.getenv("ADOBE_PASSWORD", ""),
+                          creds.get("adobe_gmail_user") or os.getenv("ADOBE_GMAIL_USER", os.getenv("GMAIL_USER", "")),
+                          creds.get("adobe_gmail_pass") or os.getenv("ADOBE_GMAIL_PASS", os.getenv("GMAIL_PASS", "")),
+                      )
+                      if not c.login():
+                          raise RuntimeError("Adobe Stock login failed")
+                      clients[site] = c
+                  elif site == "shutterstock":
+                      c = ShutterstockClient(
+                          creds.get("shutterstock_user") or os.getenv("SHUTTERSTOCK_USER", ""),
+                          creds.get("shutterstock_password") or os.getenv("SHUTTERSTOCK_PASSWORD", ""),
+                      )
+                      if not c.login():
+                          raise RuntimeError("Shutterstock login failed")
+                      clients[site] = c
+                  elif site == "pond5":
+                      c = Pond5Client(
+                          creds.get("pond5_user") or os.getenv("POND5_USER", ""),
+                          creds.get("pond5_password") or os.getenv("POND5_PASSWORD", ""),
+                      )
+                      if not c.login():
+                          raise RuntimeError("Pond5 login failed")
+                      clients[site] = c
+                  elif site == "freepik":
+                      c = FreepikClient(
+                          creds.get("freepik_email") or os.getenv("FREEPIK_EMAIL", ""),
+                          creds.get("freepik_password") or os.getenv("FREEPIK_PASSWORD", ""),
+                      )
+                      if not c.login():
+                          raise RuntimeError("Freepik/Magnific login failed")
+                      clients[site] = c
+                  elif site == "vecteezy":
+                      c = VecteezyClient(
+                          creds.get("vecteezy_email") or os.getenv("VECTEEZY_EMAIL", ""),
+                          creds.get("vecteezy_password") or os.getenv("VECTEEZY_PASSWORD", ""),
+                          creds.get("vecteezy_gmail_user") or os.getenv("VECTEEZY_GMAIL_USER", os.getenv("GMAIL_USER", "")),
+                          creds.get("vecteezy_gmail_pass") or os.getenv("VECTEEZY_GMAIL_PASS", os.getenv("GMAIL_PASS", "")),
+                      )
+                      if not c.login():
+                          raise RuntimeError("Vecteezy login failed")
+                      clients[site] = c
+                  return clients.get(site)
+
+              for qname, item_id, item in items_to_process:
+                  title = item.get("title", "Untitled Asset")
+                  desc = item.get("description", title)
+                  raw_kw = item.get("keywords", [])
+                  keywords = [k.strip() for k in raw_kw.split(",")] if isinstance(raw_kw, str) else list(raw_kw)
+                  targets = filter_safe_targets(item.get("targets", []), item.get("contentType", ""), bool(item.get("isAI", False)))
+                  file_url = item.get("fileUrl") or item.get("r2Key") or ""
+                  filename = item.get("fileName") or Path(file_url.split("?")[0]).name or f"{item_id}.mp4"
+                  is_ai = bool(item.get("isAI", False))
+
+                  print(f"[RUN] Processing {qname}/{item_id}: {filename} -> {targets}")
+                  fb_patch(f"{qname}/{item_id}", {"status": "processing", "startedAt": datetime.now(DHAKA_TZ).isoformat()})
+
+                  prev_sr = item.get("siteResults")
+                  site_results: Dict[str, Any] = dict(prev_sr) if isinstance(prev_sr, dict) else {}
+                  all_ok = True
+
+                  with tempfile.TemporaryDirectory() as tmpdir:
+                      local_file = Path(tmpdir) / filename
+                      try:
+                          r2_download(file_url, local_file)
+                          local_file = prepare_vector_package(local_file, item)
+                          title, desc, keywords = auto_generate_metadata_if_missing(local_file, qname, item_id, item)
+                          title, desc, keywords = sanitize_trademarks(title, desc, keywords)
+                          local_file = apply_seo_filename(local_file, title)
+                      except Exception as exc:
+                          fb_patch(f"{qname}/{item_id}", {"status": "failed", "error": f"R2 download failed: {exc}"})
+                          send_telegram(f"❌ <b>R2 Download Failed</b>\nFile: {filename}\nError: {exc}")
+                          continue
+
+                      for site in targets:
+                          if site not in ("adobe", "shutterstock", "pond5", "freepik", "vecteezy"):
+                              continue
+                          if isinstance(site_results.get(site), dict) and site_results[site].get("status") == "submitted":
+                              print(f"  [SKIP] {site}: already submitted earlier (Smart Partial Retry)")
+                              continue
+                          try:
+                              client = get_client(site)
+                              if site == "adobe":
+                                  res = client.upload_and_submit(local_file, title, keywords, category=str(item.get("adobeCategory", "10432")), is_ai=is_ai)
+                              elif site == "shutterstock":
+                                  res = client.upload_and_submit(local_file, title, keywords, categories=item.get("shutterstockCategories", ["4"]))
+                              elif site == "pond5":
+                                  res = client.upload_and_submit(
+                                      local_file,
+                                      title,
+                                      desc,
+                                      keywords,
+                                      includes_audio="yes" if item.get("includesAudio") else "no",
+                                      seamless_looping="yes" if item.get("seamlessLoop") else "no",
+                                  )
+                              elif site == "freepik":
+                                  res = client.upload_and_submit(local_file, title, keywords, content_type=str(item.get("contentType", "VECTOR")))
+                              elif site == "vecteezy":
+                                  res = client.upload_and_submit(local_file, title, keywords)
+                              site_results[site] = res
+                              print(f"  [OK] {site}: {res}")
+                          except Exception as exc:
+                              all_ok = False
+                              site_results[site] = {"status": "failed", "error": str(exc)}
+                              print(f"  [ERR] {site}: {exc}")
+
+                      final_status = "submitted" if all_ok else "partial_failed"
+                      fb_patch(f"{qname}/{item_id}", {
+                          "status": final_status,
+                          "siteResults": site_results,
+                          "retryCount": int(item.get("retryCount", 0) or 0) + (0 if all_ok else 1),
+                          "completedAt": datetime.now(DHAKA_TZ).isoformat(),
+                      })
+
+                      # Fail-safe R2 cleanup ONLY if all target sites succeeded
+                      if all_ok and item.get("r2Key"):
+                          r2_delete(item["r2Key"])
+
+                      summary_lines = [f"• <b>{s.title()}</b>: {v.get('status')} ({v.get('id', v.get('error', ''))})" for s, v in site_results.items()]
+                      icon = "✅" if all_ok else "⚠️"
+                      caption = f"{icon} <b>Automation Hub Auto-Submit</b>\nFile: <code>{filename}</code>\n" + "\n".join(summary_lines)
+                      if LAST_ACCOUNT_SCREENSHOT and LAST_ACCOUNT_SCREENSHOT.exists():
+                          send_telegram_media(LAST_ACCOUNT_SCREENSHOT, caption)
+                      else:
+                          send_telegram(caption)
+                  time.sleep(15)
+
+              for c in clients.values():
+                  if hasattr(c, "close"):
+                      try:
+                          c.close()
+                      except Exception:
+                          pass
+              elapsed = int(time.time() - run_started)
+              dur_str = f"{elapsed // 60} মিনিট {elapsed % 60} সেকেন্ড" if elapsed >= 60 else f"{elapsed} সেকেন্ড"
+              final_msg = (
+                  f"🏁 <b>রান সম্পন্ন</b>\n"
+                  f"━━━━━━━━━━━━━━━━\n"
+                  f"👋 {get_dhaka_greeting()}।\n"
+                  f"📁 প্রজেক্ট: Automation Hub\n"
+                  f"🔐 VPN IP: <code>{vpn_res.get('ip', 'active')}</code> ({vpn_res.get('mode', 'vpn')})\n"
+                  f"📦 প্রসেসড ফাইল: {len(items_to_process)} টি\n"
+                  f"⏱ সময় লেগেছে: {dur_str}\n"
+                  f"🕒 শেষ: {fmt_dhaka_now()}\n\n"
+                  f"🎬 রানের IP ও সেশন প্রুফ রেকর্ডিং সংযুক্ত।"
+              )
+              time.sleep(2)
+              sent_vid = False
+              valid_vids = [v for v in RECORDED_VIDEO_PATHS if v.exists() and v.stat().st_size > 1000]
+              if valid_vids:
+                  # Send the full login + dashboard + upload recording (converted to H.264 MP4)
+                  best_vid = max(valid_vids, key=lambda x: x.stat().st_size)
+                  mp4_vid = convert_webm_to_mp4(best_vid)
+                  send_telegram_media(mp4_vid, final_msg)
+                  sent_vid = True
+              if not sent_vid:
+                  proof_vid = record_session_proof_video()
+                  if proof_vid and proof_vid.exists():
+                      send_telegram_media(proof_vid, final_msg)
+                  else:
+                      send_telegram(final_msg)
+
+
+          if __name__ == "__main__":
+              try:
+                  main()
+              except Exception as fatal_exc:
+                  print(f"[FATAL] {fatal_exc}")
+                  send_telegram(
+                      f"🚨 <b>সিস্টেম ক্র্যাশ রিপোর্ট</b>\n"
+                      f"━━━━━━━━━━━━━━━━\n"
+                      f"👋 {get_dhaka_greeting()}।\n"
+                      f"📁 প্রজেক্ট: Automation Hub\n"
+                      f"🧩 ত্রুটি: <code>{html.escape(str(fatal_exc)[:260])}</code>\n"
+                      f"🕒 সময়: {fmt_dhaka_now()}"
+                  )
+                  raise
 
           # ==============================================================================
           # LIVE EARNINGS & REJECTION SYNC
@@ -4310,6 +5866,7 @@ jobs:
                   "rejectedCount": rejected_count,
                   "updatedAt": now.isoformat(),
               }
+
 
 
           def fetch_shutterstock_earnings(client: ShutterstockClient) -> Dict[str, Any]:
@@ -4687,6 +6244,7 @@ jobs:
 
 
           def main() -> None:
+              load_active_proxy_from_firebase()
               if os.getenv("SKIP_VPN_SETUP") != "true":
                   setup_vpn_from_firebase()
               creds = load_creds()
