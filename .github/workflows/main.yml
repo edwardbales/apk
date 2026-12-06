@@ -2506,13 +2506,15 @@ jobs:
                           pass
                       print("[SESSION] Saved Pond5 session expired — performing fresh login")
 
-                  # Step 1: Direct Login API (HAR [013])
-                  r = self.session.post(
+                  # Step 1: Direct Login API (HAR [013]) — only when username & password are provided
+                  r = None
+                  if self.username and self.password:
+                      r = self.session.post(
                       f"{self.BASE}/ajax/user/login/",
-                      files={"username": (None, self.username), "password": (None, self.password)},
-                      timeout=30,
-                  )
-                  if r.status_code == 200:
+                          files={"username": (None, self.username), "password": (None, self.password)},
+                          timeout=30,
+                      )
+                  if r is not None and r.status_code == 200:
                       data = r.json()
                       info = data.get("info") or {}
                       if info.get("userId"):
@@ -2525,20 +2527,59 @@ jobs:
                           save_encrypted_session("pond5", st)
                           return True
 
-                  # Fallback via Playwright if DataDome challenges direct POST
+                  # Fallback via Playwright (inject saved cookies first so Cloudflare/DataDome sees real browser!)
                   with sync_playwright() as p:
                       Path("videos").mkdir(parents=True, exist_ok=True)
                       browser, ctx = create_antidetect_context(p, record_video_dir="videos")
+                      if p5_saved and p5_saved.get("cookies"):
+                          try:
+                              ctx.add_cookies(p5_saved["cookies"])
+                          except Exception:
+                              pass
                       page = ctx.new_page()
                       page.goto(f"{self.BASE}/", wait_until="domcontentloaded", timeout=60000)
-                      page.click("a:has-text('Log in'), button:has-text('Log in')")
-                      page.fill("input[name='username']", self.username)
-                      page.fill("input[name='password']", self.password)
-                      page.click("button[type='submit']")
-                      page.wait_for_timeout(5000)
+                      page.wait_for_timeout(3500)
+                      # Check if Pond5 is already logged in via browser fetch (avoids false "expired" on Cloudflare TLS)
+                      already_in = False
+                      try:
+                          bal_txt = page.evaluate("async () => { const r = await fetch('/ajax/user/balance', {credentials:'include'}); return await r.text(); }")
+                          if bal_txt and bal_txt.strip().startswith("{") and '"info"' in bal_txt:
+                              already_in = True
+                              print("[OK] Pond5 resumed inside Playwright browser session!")
+                              # Pre-fetch earnings JSONs via browser in case raw requests gets Cloudflare-blocked later
+                              self._pw_cached_bal = json.loads(bal_txt)
+                              try:
+                                  now_d = datetime.now(DHAKA_TZ)
+                                  fin_txt = page.evaluate(f"async () => {{ const r = await fetch('/ajax/user-account/financials/{now_d.year}/{now_d.month:02d}', {{credentials:'include'}}); return await r.text(); }}")
+                                  if fin_txt and fin_txt.strip().startswith("{"):
+                                      self._pw_cached_fin = json.loads(fin_txt)
+                                  sal_txt = page.evaluate("async () => { const r = await fetch('/ajax/dashboard/sales', {credentials:'include'}); return await r.text(); }")
+                                  if sal_txt and sal_txt.strip().startswith("{"):
+                                      self._pw_cached_sales = json.loads(sal_txt)
+                              except Exception:
+                                  pass
+                      except Exception:
+                          pass
+                      if not already_in:
+                          if not self.username or not self.password:
+                              browser.close()
+                              raise RuntimeError("Pond5 session expired and POND5_USER/POND5_PASSWORD not set")
+                          login_btn = page.locator("a:has-text('Log in'), button:has-text('Log in'), a[href*='login']").first
+                          login_btn.click(timeout=20000)
+                          page.fill("input[name='username']", self.username)
+                          page.fill("input[name='password']", self.password)
+                          page.click("button[type='submit']")
+                          page.wait_for_timeout(5000)
+                      save_encrypted_session("pond5", ctx.storage_state())
                       for c in ctx.cookies():
                           self.session.cookies.set(c["name"], c["value"], domain=c["domain"], path=c["path"])
                       browser.close()
+                      if already_in:
+                          try:
+                              self._refresh_access_token()
+                          except Exception:
+                              pass
+                          return True
 
                   self._refresh_access_token()
                   bal = self.session.get(f"{self.BASE}/ajax/user/balance", timeout=20)
@@ -5258,13 +5299,15 @@ jobs:
                           pass
                       print("[SESSION] Saved Pond5 session expired — performing fresh login")
 
-                  # Step 1: Direct Login API (HAR [013])
-                  r = self.session.post(
+                  # Step 1: Direct Login API (HAR [013]) — only when username & password are provided
+                  r = None
+                  if self.username and self.password:
+                      r = self.session.post(
                       f"{self.BASE}/ajax/user/login/",
-                      files={"username": (None, self.username), "password": (None, self.password)},
-                      timeout=30,
-                  )
-                  if r.status_code == 200:
+                          files={"username": (None, self.username), "password": (None, self.password)},
+                          timeout=30,
+                      )
+                  if r is not None and r.status_code == 200:
                       data = r.json()
                       info = data.get("info") or {}
                       if info.get("userId"):
@@ -5277,20 +5320,59 @@ jobs:
                           save_encrypted_session("pond5", st)
                           return True
 
-                  # Fallback via Playwright if DataDome challenges direct POST
+                  # Fallback via Playwright (inject saved cookies first so Cloudflare/DataDome sees real browser!)
                   with sync_playwright() as p:
                       Path("videos").mkdir(parents=True, exist_ok=True)
                       browser, ctx = create_antidetect_context(p, record_video_dir="videos")
+                      if p5_saved and p5_saved.get("cookies"):
+                          try:
+                              ctx.add_cookies(p5_saved["cookies"])
+                          except Exception:
+                              pass
                       page = ctx.new_page()
                       page.goto(f"{self.BASE}/", wait_until="domcontentloaded", timeout=60000)
-                      page.click("a:has-text('Log in'), button:has-text('Log in')")
-                      page.fill("input[name='username']", self.username)
-                      page.fill("input[name='password']", self.password)
-                      page.click("button[type='submit']")
-                      page.wait_for_timeout(5000)
+                      page.wait_for_timeout(3500)
+                      # Check if Pond5 is already logged in via browser fetch (avoids false "expired" on Cloudflare TLS)
+                      already_in = False
+                      try:
+                          bal_txt = page.evaluate("async () => { const r = await fetch('/ajax/user/balance', {credentials:'include'}); return await r.text(); }")
+                          if bal_txt and bal_txt.strip().startswith("{") and '"info"' in bal_txt:
+                              already_in = True
+                              print("[OK] Pond5 resumed inside Playwright browser session!")
+                              # Pre-fetch earnings JSONs via browser in case raw requests gets Cloudflare-blocked later
+                              self._pw_cached_bal = json.loads(bal_txt)
+                              try:
+                                  now_d = datetime.now(DHAKA_TZ)
+                                  fin_txt = page.evaluate(f"async () => {{ const r = await fetch('/ajax/user-account/financials/{now_d.year}/{now_d.month:02d}', {{credentials:'include'}}); return await r.text(); }}")
+                                  if fin_txt and fin_txt.strip().startswith("{"):
+                                      self._pw_cached_fin = json.loads(fin_txt)
+                                  sal_txt = page.evaluate("async () => { const r = await fetch('/ajax/dashboard/sales', {credentials:'include'}); return await r.text(); }")
+                                  if sal_txt and sal_txt.strip().startswith("{"):
+                                      self._pw_cached_sales = json.loads(sal_txt)
+                              except Exception:
+                                  pass
+                      except Exception:
+                          pass
+                      if not already_in:
+                          if not self.username or not self.password:
+                              browser.close()
+                              raise RuntimeError("Pond5 session expired and POND5_USER/POND5_PASSWORD not set")
+                          login_btn = page.locator("a:has-text('Log in'), button:has-text('Log in'), a[href*='login']").first
+                          login_btn.click(timeout=20000)
+                          page.fill("input[name='username']", self.username)
+                          page.fill("input[name='password']", self.password)
+                          page.click("button[type='submit']")
+                          page.wait_for_timeout(5000)
+                      save_encrypted_session("pond5", ctx.storage_state())
                       for c in ctx.cookies():
                           self.session.cookies.set(c["name"], c["value"], domain=c["domain"], path=c["path"])
                       browser.close()
+                      if already_in:
+                          try:
+                              self._refresh_access_token()
+                          except Exception:
+                              pass
+                          return True
 
                   self._refresh_access_token()
                   bal = self.session.get(f"{self.BASE}/ajax/user/balance", timeout=20)
@@ -6433,6 +6515,59 @@ jobs:
           # ==============================================================================
           # LIVE EARNINGS & REJECTION SYNC
           # ==============================================================================
+          def _extract_portfolio_items(raw: Any, platform: str, status: str, limit: int = 20) -> Tuple[int, List[Dict[str, Any]]]:
+              """Safely extract (count, items) for approved/pending/rejected contributor files from any stock API JSON."""
+              if not raw:
+                  return 0, []
+              total = 0
+              rows: List[Any] = []
+              if isinstance(raw, list):
+                  rows = raw
+                  total = len(raw)
+              elif isinstance(raw, dict):
+                  for tk in ("total", "totalCount", "count", "nb_results", "total_count", "recordsTotal"):
+                      if isinstance(raw.get(tk), (int, float)):
+                          total = int(raw[tk])
+                          break
+                  for lk in ("content", "items", "data", "results", "files", "media", "uploads", "resources"):
+                      val = raw.get(lk)
+                      if isinstance(val, list):
+                          rows = val
+                          break
+                  if total == 0:
+                      total = len(rows)
+              out: List[Dict[str, Any]] = []
+              for row in rows[:limit]:
+                  if not isinstance(row, dict):
+                      continue
+                  assets_o = row.get("assets") if isinstance(row.get("assets"), dict) else {}
+                  thumb = str(
+                      row.get("thumbnailUrl") or row.get("thumbnail_url") or row.get("thumbUrl")
+                      or row.get("thumbnail") or row.get("previewUrl") or row.get("preview")
+                      or (assets_o.get("small_thumb") or {}).get("url", "") or ""
+                  ).strip()
+                  rid = str(row.get("id") or row.get("mediaId") or row.get("itemId") or row.get("uploadId") or "").strip()
+                  title = str(row.get("title") or row.get("description") or row.get("name") or row.get("filename") or f"{platform} #{rid}").strip()
+                  mt = str(row.get("mediaType") or row.get("contentType") or row.get("type") or "ASSET").upper()
+                  reason = ""
+                  raw_r = row.get("rejectionReason") or row.get("rejection_reason") or row.get("reasons") or row.get("reason") or ""
+                  if isinstance(raw_r, list):
+                      reason = ", ".join(str(x.get("name") or x.get("message") or x) if isinstance(x, dict) else str(x) for x in raw_r[:2])
+                  elif isinstance(raw_r, dict):
+                      reason = str(raw_r.get("name") or raw_r.get("message") or "")
+                  else:
+                      reason = str(raw_r or "")
+                  out.append({
+                      "platform": platform,
+                      "status": status,
+                      "id": rid,
+                      "title": title[:90],
+                      "mediaType": mt[:20],
+                      "thumbUrl": thumb,
+                      "reason": reason[:140],
+                  })
+              return max(total, len(out)), out
+
           def fetch_adobe_earnings(client: AdobeStockClient) -> Dict[str, Any]:
               now = datetime.now(DHAKA_TZ)
               start = (now - timedelta(days=90)).strftime("%Y-%m-%d")
@@ -6451,19 +6586,44 @@ jobs:
               year_earn = ov.get("sales", {}).get("earnings", {}).get("year", {})
               year_dl = ov.get("sales", {}).get("downloads", {}).get("year", {})
 
-              rejected_count = 0
-              try:
-                  rej = client.session.get(f"{client.BASE}/uploads/rejected", timeout=20).json()
-                  if isinstance(rej, dict):
-                      rejected_count = len(rej.get("content", []) or rej.get("items", []) or [])
-              except Exception:
-                  pass
+              ad_pending_cnt, ad_pending_items = 0, []
+              ad_rejected_cnt, ad_rejected_items = 0, []
+              ad_approved_cnt, ad_approved_items = 0, []
+              for st_name, eps in [
+                  ("pending", [f"{client.BASE}/uploads/pending", f"{client.BASE}/uploads/in-review"]),
+                  ("rejected", [f"{client.BASE}/uploads/rejected"]),
+                  ("approved", [f"{client.BASE}/uploads/approved", f"{client.BASE}/uploads/published"]),
+              ]:
+                  for ep in eps:
+                      try:
+                          rr = client.session.get(ep, params={"limit": 20}, timeout=15)
+                          if rr.status_code == 200 and rr.text.strip().startswith(("{", "[")):
+                              cnt, its = _extract_portfolio_items(rr.json(), "Adobe Stock", st_name, 15)
+                              if st_name == "pending": ad_pending_cnt, ad_pending_items = cnt, its
+                              elif st_name == "rejected": ad_rejected_cnt, ad_rejected_items = cnt, its
+                              else: ad_approved_cnt, ad_approved_items = cnt, its
+                              break
+                      except Exception:
+                          pass
+              rejected_count = ad_rejected_cnt
 
               ad_recent = []
               ad_by_ct: Dict[str, Dict[str, Any]] = {}
               try:
-                  sr = client.session.get(f"{client.BASE}/insights/sales", params={"limit": 50, "offset": 0}, timeout=20)
-                  if sr.status_code == 200 and sr.text.strip().startswith(("{", "[")):
+                  sr = None
+                  for ep, prm in [
+                      (f"{client.BASE}/insights/top-sellers", {"time_range": "year", "limit": 50}),
+                      (f"{client.BASE}/insights/sales", {"limit": 50, "offset": 0}),
+                      (f"{client.BASE}/user/statistics/sales", {"limit": 50}),
+                  ]:
+                      try:
+                          cand = client.session.get(ep, params=prm, timeout=20)
+                          if cand.status_code == 200 and cand.text.strip().startswith(("{", "[")):
+                              sr = cand
+                              break
+                      except Exception:
+                          pass
+                  if sr is not None and sr.status_code == 200 and sr.text.strip().startswith(("{", "[")):
                       sdata = sr.json()
                       rows = sdata if isinstance(sdata, list) else (sdata.get("sales") or sdata.get("items") or sdata.get("content") or [])
                       for row in rows[:50]:
@@ -6509,6 +6669,35 @@ jobs:
               except Exception:
                   pass
 
+              ad_payouts = []
+              try:
+                  raw_po = ins.get("payouts") or ins.get("payoutHistory") or []
+                  if not raw_po:
+                      for pep in (f"{client.BASE}/insights/payouts", f"{client.BASE}/payout/history", f"{client.BASE}/user/payouts"):
+                          try:
+                              pr = client.session.get(pep, timeout=15)
+                              if pr.status_code == 200 and pr.text.strip().startswith(("{", "[")):
+                                  pd = pr.json()
+                                  raw_po = pd if isinstance(pd, list) else (pd.get("payouts") or pd.get("history") or pd.get("data") or [])
+                                  if raw_po:
+                                      break
+                          except Exception:
+                              pass
+                  for p in (raw_po if isinstance(raw_po, list) else [])[:20]:
+                      if not isinstance(p, dict):
+                          continue
+                      pamt = p.get("amount", 0.0)
+                      if isinstance(pamt, dict):
+                          pamt = pamt.get("amount", 0.0)
+                      ad_payouts.append({
+                          "platform": "Adobe Stock",
+                          "date": str(p.get("date") or p.get("createdAt") or p.get("paidAt") or "")[:10],
+                          "amount": round(float(pamt or 0.0), 2),
+                          "status": str(p.get("status") or "Paid"),
+                      })
+              except Exception:
+                  pass
+
               return {
                   "available": round(float(avail.get("amount", 0.0)), 2),
                   "minCashout": min_cashout,
@@ -6518,6 +6707,8 @@ jobs:
                   "rejectedCount": rejected_count,
                   "byContentType": ad_by_ct,
                   "recentSales": ad_recent,
+                  "payouts": ad_payouts,
+                  "portfolioStatus": {"approved": ad_approved_cnt, "pending": ad_pending_cnt, "rejected": ad_rejected_cnt, "items": (ad_pending_items + ad_rejected_items + ad_approved_items)[:30]},
                   "updatedAt": now.isoformat(),
               }
 
@@ -6615,6 +6806,23 @@ jobs:
               except Exception:
                   pass
 
+              ss_port = {"approved": 0, "pending": 0, "rejected": 0, "items": []}
+              for st_name, eps in [
+                  ("pending", [(f"{client.BASE}/v2/uploads/pending", {"per_page": 20}), (f"{client.BASE}/uploads/pending", {"per_page": 20})]),
+                  ("approved", [(f"{client.BASE}/v2/uploads/reviewed", {"status": "approved", "per_page": 20}), (f"{client.BASE}/uploads/reviewed", {"status": "approved", "per_page": 20})]),
+                  ("rejected", [(f"{client.BASE}/v2/uploads/reviewed", {"status": "rejected", "per_page": 20}), (f"{client.BASE}/uploads/reviewed", {"status": "rejected", "per_page": 20})]),
+              ]:
+                  for ep, prm in eps:
+                      try:
+                          rr = client.session.get(ep, params=prm, timeout=15)
+                          if rr.status_code == 200 and rr.text.strip().startswith(("{", "[")):
+                              cnt, its = _extract_portfolio_items(rr.json(), "Shutterstock", st_name, 15)
+                              ss_port[st_name] = cnt
+                              ss_port["items"].extend(its)
+                              break
+                      except Exception:
+                          pass
+
               return {
                   "unpaid": round(float(hdr.get("unpaid", {}).get("total", 0.0)), 2),
                   "unpaidDownloads": int(hdr.get("unpaid", {}).get("count", 0)),
@@ -6627,15 +6835,26 @@ jobs:
                   "byContentType": ss_by_ct,
                   "recentSales": recent_sales,
                   "payouts": payouts,
+                  "portfolioStatus": ss_port,
                   "updatedAt": now.isoformat(),
               }
 
 
           def fetch_pond5_earnings(client: Pond5Client) -> Dict[str, Any]:
               now = datetime.now(DHAKA_TZ)
-              bal = client.session.get(f"{client.BASE}/ajax/user/balance", timeout=20).json()
-              fin = client.session.get(f"{client.BASE}/ajax/user-account/financials/{now.year}/{now.month:02d}", timeout=20).json()
-              sales = client.session.get(f"{client.BASE}/ajax/dashboard/sales", timeout=20).json()
+              bal = getattr(client, "_pw_cached_bal", None) or client.session.get(f"{client.BASE}/ajax/user/balance", timeout=20).json()
+              fin = getattr(client, "_pw_cached_fin", None)
+              if fin is None:
+                  try:
+                      fin = client.session.get(f"{client.BASE}/ajax/user-account/financials/{now.year}/{now.month:02d}", timeout=20).json()
+                  except Exception:
+                      fin = {}
+              sales = getattr(client, "_pw_cached_sales", None)
+              if sales is None:
+                  try:
+                      sales = client.session.get(f"{client.BASE}/ajax/dashboard/sales", timeout=20).json()
+                  except Exception:
+                      sales = {}
 
               bal_map = {row["id"]: float(row.get("amount", 0.0)) for row in bal.get("info", []) if "id" in row}
               fin_sum = fin.get("financials", {}).get("summary", {})
@@ -6945,6 +7164,7 @@ jobs:
 
               # 4. Merge real payout history
               payments: List[Dict[str, Any]] = []
+              payments.extend(report.get("adobe", {}).get("payouts", []))
               payments.extend(report.get("shutterstock", {}).get("payouts", []))
               payments.extend(report.get("freepik", {}).get("payouts", []))
               payments.extend(report.get("vecteezy", {}).get("payouts", []))
@@ -6952,6 +7172,26 @@ jobs:
               if p5_pay > 0:
                   payments.append({"platform": "Pond5", "date": now.strftime("%Y-%m"), "amount": round(p5_pay, 2), "status": "Paid"})
               report["payments"] = payments
+
+              # 5. Merge live Portfolio Review Status (Approved / Pending / Rejected) across all sites
+              ps_by_site: Dict[str, Dict[str, int]] = {}
+              ps_items: List[Dict[str, Any]] = []
+              tot_app = tot_pen = tot_rej = 0
+              for skey, slabel in [("adobe", "Adobe Stock"), ("shutterstock", "Shutterstock"), ("pond5", "Pond5"), ("freepik", "Freepik"), ("vecteezy", "Vecteezy")]:
+                  srec = report.get(skey) or {}
+                  ps = srec.get("portfolioStatus") or {}
+                  a_c = int(ps.get("approved", 0) or (srec.get("downloads", 0) if skey == "vecteezy" else 0))
+                  p_c = int(ps.get("pending", 0) or 0)
+                  r_c = int(ps.get("rejected", 0) or srec.get("rejectedCount", 0) or 0)
+                  if a_c or p_c or r_c or ps.get("items"):
+                      ps_by_site[skey] = {"label": slabel, "approved": a_c, "pending": p_c, "rejected": r_c}
+                      tot_app += a_c; tot_pen += p_c; tot_rej += r_c
+                      ps_items.extend(ps.get("items") or [])
+              report["portfolioStatus"] = {
+                  "totals": {"approved": tot_app, "pending": tot_pen, "rejected": tot_rej},
+                  "bySite": ps_by_site,
+                  "items": ps_items[:60],
+              }
 
 
           def main() -> None:
@@ -6961,7 +7201,14 @@ jobs:
               creds = load_creds()
               now = datetime.now(DHAKA_TZ)
               report: Dict[str, Any] = {}
-              lines = [f"💰 <b>Stock Content Studio Earnings Sync</b> ({now.strftime('%Y-%m-%d %H:%M')} BDT)"]
+              _hr = now.hour
+              _greet = "শুভ সকাল" if 5 <= _hr < 12 else ("শুভ দুপুর" if 12 <= _hr < 15 else ("শুভ বিকেল" if 15 <= _hr < 18 else ("শুভ সন্ধ্যা" if 18 <= _hr < 21 else "শুভ রাত্রি")))
+              lines = [
+                  "💰 <b>আর্নিংস রিপোর্ট · Automation Hub</b>",
+                  "━━━━━━━━━━━━━━━━",
+                  f"👋 {_greet}! | 🕒 {now.strftime('%d %b, %I:%M %p')} (ঢাকা)",
+                  "",
+              ]
               sess_cache_all = (fb_get("sessionCache") or {}) if ENABLE_SESSION_CACHE else {}
               def _has_saved_session(site_key: str) -> bool:
                   rec = sess_cache_all.get(site_key) if isinstance(sess_cache_all, dict) else None
@@ -6980,9 +7227,9 @@ jobs:
                       if c.login():
                           data = fetch_adobe_earnings(c)
                           report["adobe"] = data
-                          lines.append(f"• <b>Adobe Stock</b>: Available ${data['available']:.2f} | Year ${data['yearlyEarnings']:.2f} ({data['yearlyDownloads']} DL)")
+                          lines.append(f"• <b>Adobe Stock:</b> ${data['available']:.2f} (বছর: ${data['yearlyEarnings']:.2f} · {data['yearlyDownloads']} সেল)")
                   except Exception as exc:
-                      lines.append(f"• <b>Adobe Stock</b>: ❌ {exc}")
+                      lines.append("• <b>Adobe Stock:</b> ❌ লগইন/সেশন ব্যর্থ")
 
               ss_user = creds.get("shutterstock_user") or os.getenv("SHUTTERSTOCK_USER", "")
               ss_pass = creds.get("shutterstock_password") or os.getenv("SHUTTERSTOCK_PASSWORD", "")
@@ -6992,9 +7239,9 @@ jobs:
                       if c.login():
                           data = fetch_shutterstock_earnings(c)
                           report["shutterstock"] = data
-                          lines.append(f"• <b>Shutterstock</b>: Unpaid ${data['unpaid']:.2f} ({data['unpaidDownloads']} DL) | Month ${data['currentMonth']:.2f}")
+                          lines.append(f"• <b>Shutterstock:</b> ${data['unpaid']:.2f} (এই মাস: ${data['currentMonth']:.2f} · {data['unpaidDownloads']} সেল)")
                   except Exception as exc:
-                      lines.append(f"• <b>Shutterstock</b>: ❌ {exc}")
+                      lines.append("• <b>Shutterstock:</b> ❌ লগইন/সেশন ব্যর্থ")
 
               p5_user = creds.get("pond5_user") or os.getenv("POND5_USER", "")
               p5_pass = creds.get("pond5_password") or os.getenv("POND5_PASSWORD", "")
@@ -7004,9 +7251,9 @@ jobs:
                       if c.login():
                           data = fetch_pond5_earnings(c)
                           report["pond5"] = data
-                          lines.append(f"• <b>Pond5</b>: Balance ${data['balance']:.2f} | Month ${data['monthEarnings']:.2f}")
+                          lines.append(f"• <b>Pond5:</b> ${data['balance']:.2f} (এই মাস: ${data['monthEarnings']:.2f})")
                   except Exception as exc:
-                      lines.append(f"• <b>Pond5</b>: ❌ {exc}")
+                      lines.append("• <b>Pond5:</b> ❌ লগইন/সেশন ব্যর্থ")
 
               fp_email = creds.get("freepik_email") or os.getenv("FREEPIK_EMAIL", "")
               fp_pass = creds.get("freepik_password") or os.getenv("FREEPIK_PASSWORD", "")
@@ -7016,9 +7263,9 @@ jobs:
                       if c.login():
                           data = fetch_freepik_earnings(c)
                           report["freepik"] = data
-                          lines.append(f"• <b>Freepik/Magnific</b>: Balance ${data['balance']:.2f} | Month ${data['monthEarnings']:.2f}")
+                          lines.append(f"• <b>Freepik:</b> ${data['balance']:.2f} (এই মাস: ${data['monthEarnings']:.2f})")
                   except Exception as exc:
-                      lines.append(f"• <b>Freepik/Magnific</b>: ❌ {exc}")
+                      lines.append("• <b>Freepik:</b> ❌ লগইন/সেশন ব্যর্থ")
 
               vz_email = creds.get("vecteezy_email") or os.getenv("VECTEEZY_EMAIL", "")
               vz_pass = creds.get("vecteezy_password") or os.getenv("VECTEEZY_PASSWORD", "")
@@ -7033,9 +7280,9 @@ jobs:
                       if c.login():
                           data = fetch_vecteezy_earnings(c)
                           report["vecteezy"] = data
-                          lines.append(f"• <b>Vecteezy</b>: Unpaid ${data['balance']:.2f} | Total ${data['totalEarnings']:.2f}")
+                          lines.append(f"• <b>Vecteezy:</b> ${data['balance']:.2f} (মোট: ${data['totalEarnings']:.2f})")
                   except Exception as exc:
-                      lines.append(f"• <b>Vecteezy</b>: ❌ {exc}")
+                      lines.append("• <b>Vecteezy:</b> ❌ লগইন/সেশন ব্যর্থ")
 
               if report:
                   total_avail = round(
@@ -7049,35 +7296,12 @@ jobs:
                   build_analytics(report, now)
                   report["summary"] = {"totalAvailableBalance": total_avail, "updatedAt": now.isoformat()}
                   fb_patch("earnings", report)
-                  # Per-site Content Type Breakdown
-                  ct_lines = []
-                  for skey, slabel in [("adobe", "Adobe"), ("shutterstock", "Shutterstock"), ("pond5", "Pond5"), ("freepik", "Freepik"), ("vecteezy", "Vecteezy")]:
-                      s_ct = (report.get(skey) or {}).get("byContentType") or {}
-                      parts = []
-                      for ck, cv in s_ct.items():
-                          dl = int((cv or {}).get("downloads", 0) or 0)
-                          am = float((cv or {}).get("amount", 0.0) or 0.0)
-                          if dl > 0 or am > 0:
-                              parts.append(f"{ck.upper()}: {dl} DL (${am:.2f})")
-                      if parts:
-                          ct_lines.append(f"  • <b>{slabel}</b> → " + " | ".join(parts))
-                  if ct_lines:
-                      lines.append("\n🎨 <b>Content Type Breakdown:</b>")
-                      lines.extend(ct_lines)
-
-                  # Top / Recent Sold Items (which specific content sold & how much earned)
-                  rec_all = report.get("recentSales") or []
-                  if rec_all:
-                      lines.append("\n🧾 <b>Recent Sold Content (Top 8):</b>")
-                      for rs in rec_all[:8]:
-                          r_plat = rs.get("platform", "")
-                          r_mt = str(rs.get("mediaType", "")).upper()
-                          r_title = str(rs.get("title") or rs.get("itemId") or "Asset")[:48]
-                          r_amt = float(rs.get("amount", 0.0) or 0.0)
-                          r_dt = str(rs.get("date") or "")
-                          lines.append(f"  • [{r_plat} · {r_mt}] {r_title} — <b>${r_amt:.2f}</b>" + (f" ({r_dt})" if r_dt else ""))
-
-                  lines.append(f"\n📊 <b>Total Available Balance: ${total_avail:.2f}</b>")
+                  ps_tot = (report.get("portfolioStatus") or {}).get("totals") or {}
+                  lines.append("")
+                  lines.append(f"💵 <b>মোট ব্যালেন্স: ${total_avail:.2f}</b>")
+                  if any(ps_tot.get(k, 0) for k in ("approved", "pending", "rejected")):
+                      lines.append(f"📂 <b>স্ট্যাটাস:</b> ✅ {ps_tot.get('approved', 0)} অ্যাপ্রুভ | ⏳ {ps_tot.get('pending', 0)} পেন্ডিং | ❌ {ps_tot.get('rejected', 0)} রিজেক্ট")
+                  lines.append("📱 বিস্তারিত সেলস, থাম্বনেইল ও পেমেন্ট ড্যাশবোর্ডে দেখুন।")
 
               msg = "\n".join(lines)
               print(msg)
