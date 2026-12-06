@@ -872,12 +872,12 @@ jobs:
                 if (process.env.GITHUB_ENV) {
                   try {
                     fs.appendFileSync(process.env.GITHUB_ENV, [
-                      `VPN_ACTIVE=true`,
+                      `VPN_ACTIVE=1`,
                       `VPN_TYPE=proxy`,
                       `VPN_PROFILE_NAME=${name}`,
                       `VPN_PUBLIC_IP=${pIp}`,
                       `VPN_REAL_IP=${beforeIpStr}`,
-                      `VPN_KEEP_PROXY=true`,
+                      `VPN_KEEP_PROXY=1`,
                     ].join("\n") + "\n");
                   } catch (_) {}
                 }
