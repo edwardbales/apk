@@ -570,6 +570,16 @@ jobs:
                 if (info && info.ip) return info;
               } catch (e) { lastErr = `${p.url}: ${e.message}`; }
             }
+            if (IS_WIN) {
+              for (const p of probes) {
+                try {
+                  const out = execFileSync("curl.exe", ["-4", "-sS", "--max-time", "15", "--ssl-no-revoke", "-A", "curl/8.0", p.url], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+                  const j = JSON.parse(out);
+                  const info = p.map(j);
+                  if (info && info.ip) return info;
+                } catch (ce) { lastErr = `${p.url} (curl4): ${String(ce && ce.message || ce).slice(0, 120)}`; }
+              }
+            }
             throw new Error(`public IP lookup failed (${lastErr})`);
           }
           async function stockSiteCheck() {
@@ -703,7 +713,19 @@ jobs:
               }
             }
             const notes = [];
-            if (!/^\s*DNS\s*=/mi.test(cfg)) { cfg = cfg.replace(/^\s*\[Interface\]\s*$/mi, "[Interface]\nDNS = 1.1.1.1, 8.8.8.8"); notes.push("DNS 1.1.1.1 added"); }
+            // Force clean IPv4 public DNS & safe MTU=1280 on Windows runners to prevent private/IPv6 DNS blackhole & TLS MTU stalls
+            if (IS_WIN) {
+              cfg = cfg.replace(/^\s*DNS\s*=.*$/gmi, "").replace(/\n{2,}/g, "\n");
+              cfg = cfg.replace(/^\s*\[Interface\]\s*$/mi, "[Interface]\nDNS = 1.1.1.1, 8.8.8.8");
+              notes.push("DNS forced to 1.1.1.1, 8.8.8.8 (IPv4)");
+              if (!/^\s*MTU\s*=/mi.test(cfg)) {
+                cfg = cfg.replace(/^\s*\[Interface\]\s*$/mi, "[Interface]\nMTU = 1280");
+                notes.push("MTU = 1280 added (Windows runner TLS stability)");
+              }
+            } else if (!/^\s*DNS\s*=/mi.test(cfg)) {
+              cfg = cfg.replace(/^\s*\[Interface\]\s*$/mi, "[Interface]\nDNS = 1.1.1.1, 8.8.8.8");
+              notes.push("DNS 1.1.1.1 added");
+            }
             if (IS_WIN && /^\s*AllowedIPs\s*=.*0\.0\.0\.0\/0/mi.test(cfg)) {
               cfg = cfg.replace(/^\s*AllowedIPs\s*=.*$/mi, "AllowedIPs = 0.0.0.0/1, 128.0.0.0/1");
               notes.push("Windows runner fast-route: AllowedIPs -> 0.0.0.0/1, 128.0.0.0/1 (100% IPv4 VPN, no 10m WFP stall)");
@@ -803,7 +825,7 @@ jobs:
               const deadline = Date.now() + 30 * 1000;
               while (Date.now() < deadline) {
                 const s = run(wg, ["show", WG_TUNNEL], { timeout: 4000 }).out || "";
-                if (/latest handshake/i.test(s)) { log("✅ WireGuard handshake completed"); return; }
+                if (/latest handshake/i.test(s)) { log("✅ WireGuard handshake completed"); ps("ipconfig /flushdns | Out-Null"); return; }
                 await sleep(1000);
               }
               const svc = ps(`(Get-Service -Name 'WireGuardTunnel$${WG_TUNNEL}' -ErrorAction SilentlyContinue).Status`).out.trim();
@@ -2377,7 +2399,7 @@ jobs:
                   content_id = content["id"]
                   content_type = content.get("contentType", 4)
                   cat_val = str(category or content.get("category") or "10432")
-                  clean_kw = [k.strip() for k in keywords if k.strip()][:49]
+                  clean_kw = [k.strip() for k in keywords if k.strip()][:40]
 
                   custom_fields = []
                   if is_ai:
@@ -2564,7 +2586,7 @@ jobs:
                       raise TimeoutError("Shutterstock ingestion polling timed out")
 
                   # Step 4: Save metadata via bulk/update (HAR [558])
-                  clean_kw = [k.strip() for k in keywords if k.strip()][:50]
+                  clean_kw = [k.strip() for k in keywords if k.strip()][:40]
                   cats = [str(c) for c in (categories or ["4"])][:2]
                   update_payload = {
                       "ids": [media_id],
@@ -2838,7 +2860,7 @@ jobs:
                   keyword_snapshot = ks_m.group(1) if ks_m else ""
 
                   # Step 5: Save & Submit for Review (HAR [1882])
-                  kw_str = ",".join([k.strip() for k in keywords if k.strip()][:50])
+                  kw_str = ",".join([k.strip() for k in keywords if k.strip()][:40])
                   form_fields = {
                       "token": (None, form_token),
                       "submit_what": (None, "Save and Submit for Review"),
@@ -3155,7 +3177,7 @@ jobs:
                       raise RuntimeError(f"Freepik /xhr/upload/stored returned no asset id: {str(st_j)[:200]}")
 
                   # Step 4: Update title & tags
-                  clean_kw = [k.strip() for k in keywords if k.strip()][:50]
+                  clean_kw = [k.strip() for k in keywords if k.strip()][:40]
                   self._xhr("POST", "/xhr/upload/update", {"ids": [asset_id], "title": title[:200]})
                   if clean_kw:
                       self._xhr("POST", "/xhr/upload/update", {"ids": [asset_id], "tags": clean_kw})
@@ -3579,13 +3601,13 @@ jobs:
           }
 
           def auto_generate_metadata_if_missing(local_file: Path, qname: str, item_id: str, item: Dict[str, Any]) -> Tuple[str, str, List[str]]:
-              """If keywords are empty, auto-generate SEO title, description & 45-49 keywords using official Gemini API with multi-key rotation."""
+              """If keywords are empty, auto-generate SEO title, description & 30-40 keywords using official Gemini API with multi-key rotation."""
               title = str(item.get("title") or "").strip()
               desc = str(item.get("description") or "").strip()
               raw_kw = item.get("keywords") or []
               keywords = [str(k).strip() for k in (raw_kw.split(",") if isinstance(raw_kw, str) else raw_kw) if str(k).strip()]
               if keywords and title:
-                  return title, desc or title, keywords[:49]
+                  return title, desc or title, keywords[:40]
 
               keys_raw = os.getenv("GEMINI_API_KEYS", "") or os.getenv("GEMINI_API_KEY", "")
               if not keys_raw:
@@ -3618,7 +3640,7 @@ jobs:
               prompt = (
                   f"You are a microstock SEO expert for Adobe Stock, Shutterstock, Freepik & Pond5. "
                   f"Analyze this {item.get('contentType', 'STOCK')} asset (filename: '{local_file.name}') and return ONLY valid JSON with: "
-                  f"title (50-140 chars, commercial English, no brand names), description (1-2 sentences), keywords (array of 45-49 ranked SEO keywords), and category (one exact key from: illustrations, abstract, backgrounds, business, holidays, technology, nature, food, people, education, architecture, animals, health, sports, transportation)."
+                  f"title (50-140 chars, commercial English, no brand names), description (1-2 sentences), keywords (array of 30-40 ranked SEO keywords), and category (one exact key from: illustrations, abstract, backgrounds, business, holidays, technology, nature, food, people, education, architecture, animals, health, sports, transportation)."
               )
               parts: List[Dict[str, Any]] = [{"text": prompt}]
               if b64_img:
@@ -3644,7 +3666,7 @@ jobs:
                       parsed = json.loads(txt)
                       new_title = title or str(parsed.get("title") or local_file.stem)[:200]
                       new_desc = desc or str(parsed.get("description") or new_title)
-                      new_kw = keywords or [str(k).strip() for k in (parsed.get("keywords") or []) if str(k).strip()][:49]
+                      new_kw = (keywords or [str(k).strip() for k in (parsed.get("keywords") or []) if str(k).strip()])[:40]
                       cat_key = str(parsed.get("category") or item.get("category") or "illustrations").lower().strip()
                       cm = CATEGORY_SITE_MAP.get(cat_key, CATEGORY_SITE_MAP["illustrations"])
                       ss_cats = list(cm["ss"])
@@ -3693,7 +3715,7 @@ jobs:
                       continue
                   seen.add(ks)
                   c_kw.append(ks)
-                  if len(c_kw) >= 49:
+                  if len(c_kw) >= 40:
                       break
               return c_title or title, c_desc or c_title, c_kw
 
@@ -5540,7 +5562,7 @@ jobs:
                   content_id = content["id"]
                   content_type = content.get("contentType", 4)
                   cat_val = str(category or content.get("category") or "10432")
-                  clean_kw = [k.strip() for k in keywords if k.strip()][:49]
+                  clean_kw = [k.strip() for k in keywords if k.strip()][:40]
 
                   custom_fields = []
                   if is_ai:
@@ -5727,7 +5749,7 @@ jobs:
                       raise TimeoutError("Shutterstock ingestion polling timed out")
 
                   # Step 4: Save metadata via bulk/update (HAR [558])
-                  clean_kw = [k.strip() for k in keywords if k.strip()][:50]
+                  clean_kw = [k.strip() for k in keywords if k.strip()][:40]
                   cats = [str(c) for c in (categories or ["4"])][:2]
                   update_payload = {
                       "ids": [media_id],
@@ -6001,7 +6023,7 @@ jobs:
                   keyword_snapshot = ks_m.group(1) if ks_m else ""
 
                   # Step 5: Save & Submit for Review (HAR [1882])
-                  kw_str = ",".join([k.strip() for k in keywords if k.strip()][:50])
+                  kw_str = ",".join([k.strip() for k in keywords if k.strip()][:40])
                   form_fields = {
                       "token": (None, form_token),
                       "submit_what": (None, "Save and Submit for Review"),
@@ -6318,7 +6340,7 @@ jobs:
                       raise RuntimeError(f"Freepik /xhr/upload/stored returned no asset id: {str(st_j)[:200]}")
 
                   # Step 4: Update title & tags
-                  clean_kw = [k.strip() for k in keywords if k.strip()][:50]
+                  clean_kw = [k.strip() for k in keywords if k.strip()][:40]
                   self._xhr("POST", "/xhr/upload/update", {"ids": [asset_id], "title": title[:200]})
                   if clean_kw:
                       self._xhr("POST", "/xhr/upload/update", {"ids": [asset_id], "tags": clean_kw})
@@ -6742,13 +6764,13 @@ jobs:
           }
 
           def auto_generate_metadata_if_missing(local_file: Path, qname: str, item_id: str, item: Dict[str, Any]) -> Tuple[str, str, List[str]]:
-              """If keywords are empty, auto-generate SEO title, description & 45-49 keywords using official Gemini API with multi-key rotation."""
+              """If keywords are empty, auto-generate SEO title, description & 30-40 keywords using official Gemini API with multi-key rotation."""
               title = str(item.get("title") or "").strip()
               desc = str(item.get("description") or "").strip()
               raw_kw = item.get("keywords") or []
               keywords = [str(k).strip() for k in (raw_kw.split(",") if isinstance(raw_kw, str) else raw_kw) if str(k).strip()]
               if keywords and title:
-                  return title, desc or title, keywords[:49]
+                  return title, desc or title, keywords[:40]
 
               keys_raw = os.getenv("GEMINI_API_KEYS", "") or os.getenv("GEMINI_API_KEY", "")
               if not keys_raw:
@@ -6781,7 +6803,7 @@ jobs:
               prompt = (
                   f"You are a microstock SEO expert for Adobe Stock, Shutterstock, Freepik & Pond5. "
                   f"Analyze this {item.get('contentType', 'STOCK')} asset (filename: '{local_file.name}') and return ONLY valid JSON with: "
-                  f"title (50-140 chars, commercial English, no brand names), description (1-2 sentences), keywords (array of 45-49 ranked SEO keywords), and category (one exact key from: illustrations, abstract, backgrounds, business, holidays, technology, nature, food, people, education, architecture, animals, health, sports, transportation)."
+                  f"title (50-140 chars, commercial English, no brand names), description (1-2 sentences), keywords (array of 30-40 ranked SEO keywords), and category (one exact key from: illustrations, abstract, backgrounds, business, holidays, technology, nature, food, people, education, architecture, animals, health, sports, transportation)."
               )
               parts: List[Dict[str, Any]] = [{"text": prompt}]
               if b64_img:
@@ -6807,7 +6829,7 @@ jobs:
                       parsed = json.loads(txt)
                       new_title = title or str(parsed.get("title") or local_file.stem)[:200]
                       new_desc = desc or str(parsed.get("description") or new_title)
-                      new_kw = keywords or [str(k).strip() for k in (parsed.get("keywords") or []) if str(k).strip()][:49]
+                      new_kw = (keywords or [str(k).strip() for k in (parsed.get("keywords") or []) if str(k).strip()])[:40]
                       cat_key = str(parsed.get("category") or item.get("category") or "illustrations").lower().strip()
                       cm = CATEGORY_SITE_MAP.get(cat_key, CATEGORY_SITE_MAP["illustrations"])
                       ss_cats = list(cm["ss"])
@@ -6856,7 +6878,7 @@ jobs:
                       continue
                   seen.add(ks)
                   c_kw.append(ks)
-                  if len(c_kw) >= 49:
+                  if len(c_kw) >= 40:
                       break
               return c_title or title, c_desc or c_title, c_kw
 
