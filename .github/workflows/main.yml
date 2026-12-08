@@ -1155,6 +1155,50 @@ jobs:
                   print(f"[WARN] Telegram notify failed: {exc}")
 
 
+          def send_error_screenshot(site: str, err_msg: str, page=None) -> None:
+              """Capture a live browser screenshot on any upload/submit error and send to Telegram."""
+              try:
+                  shot_dir = Path("error_shots")
+                  shot_dir.mkdir(parents=True, exist_ok=True)
+                  shot_path = shot_dir / f"err_{site}_{int(time.time())}.png"
+                  if page is not None:
+                      page.screenshot(path=str(shot_path), full_page=False)
+                  else:
+                      _err_urls = {
+                          "adobe": "https://contributor.stock.adobe.com/en/uploads",
+                          "shutterstock": "https://submit.shutterstock.com/dashboard",
+                          "pond5": "https://www.pond5.com/index.php?page=my_uploads&status=needs_edit",
+                          "freepik": "https://contributor.freepik.com/files/under-revision",
+                          "vecteezy": "https://www.vecteezy.com/contributors/portfolio/pending",
+                          "istock": "https://esp.gettyimages.com/",
+                      }
+                      _u = _err_urls.get(site.lower())
+                      if not _u:
+                          return
+                      _saved = load_encrypted_session(site.lower())
+                      with sync_playwright() as _ep:
+                          _eb, _ec = create_antidetect_context(_ep)
+                          if _saved and _saved.get("cookies"):
+                              try:
+                                  _ec.add_cookies(_saved["cookies"])
+                              except Exception:
+                                  pass
+                          _epg = _ec.new_page()
+                          _epg.goto(_u, wait_until="domcontentloaded", timeout=45000)
+                          _epg.wait_for_timeout(3000)
+                          _epg.screenshot(path=str(shot_path), full_page=False)
+                          _ec.close(); _eb.close()
+                  if shot_path.exists():
+                      cap = (
+                          f"📸 <b>{site.title()} · Error Screenshot</b>\n"
+                          f"❌ <code>{html.escape(str(err_msg)[:360])}</code>\n"
+                          f"🕒 {datetime.now(DHAKA_TZ).strftime('%d %b %Y · %I:%M %p')}"
+                      )
+                      send_telegram_media(shot_path, cap)
+              except Exception as _se:
+                  print(f"  [WARN] Error screenshot failed for {site}: {_se}")
+
+
           def send_telegram_media(file_path: Path, caption: str) -> None:
               if not TG_BOT_TOKEN or not TG_CHAT_ID:
                   print("[TG] Skipped media: TG_BOT_TOKEN or TG_CHAT_ID secret is empty.")
@@ -1513,7 +1557,7 @@ jobs:
 
           IN_REVIEW_URLS: Dict[str, Tuple[str, str]] = {
               "adobe": ("Adobe Stock", "https://contributor.stock.adobe.com/en/uploads?tab=in_review"),
-              "shutterstock": ("Shutterstock", "https://submit.shutterstock.com/portfolio/pending"),
+              "shutterstock": ("Shutterstock", "https://submit.shutterstock.com/dashboard"),
               "pond5": ("Pond5", "https://www.pond5.com/index.php?page=my_uploads&status=pending"),
               "freepik": ("Freepik", "https://contributor.freepik.com/files/under-revision"),
               "vecteezy": ("Vecteezy", "https://www.vecteezy.com/contributors/portfolio/pending"),
@@ -2432,46 +2476,102 @@ jobs:
                   }
                   sr = self.session.post(f"{self.BASE}/indexation/save?m=1", json=save_payload, timeout=30)
                   if sr.status_code == 403:
-                      print("  [ADOBE] HTTP 403 on requests indexation/save — executing save & submit inside Playwright browser...")
+                      print("  [ADOBE] HTTP 403 on requests indexation/save — extracting real CSRF & submitting via Playwright browser...")
                       with sync_playwright() as _ap:
                           _ab, _ac = create_antidetect_context(_ap)
                           _ac.add_cookies(_requests_cookies_to_state(self.session)["cookies"])
                           _pg = _ac.new_page()
+                          _captured_csrf = {"val": ""}
+                          def _on_req(req):
+                              for hk, hv in (req.headers or {}).items():
+                                  if "csrf" in hk.lower() or "xsrf" in hk.lower():
+                                      if hv:
+                                          _captured_csrf["val"] = hv
+                          _pg.on("request", _on_req)
                           _pg.goto(f"{self.BASE}/uploads", wait_until="domcontentloaded", timeout=60000)
-                          _pg.wait_for_timeout(2500)
+                          _pg.wait_for_timeout(4000)
+                          _html_ad = _pg.content()
+                          _csrf = _captured_csrf["val"]
+                          if not _csrf:
+                              _m_csrf = re.search(r"""(?:csrf[_-]?token|csrfToken|xsrfToken)["']?\s*[:=]\s*["']([A-Za-z0-9_\-\.=+/]{12,})["']""", _html_ad, re.I)
+                              if _m_csrf:
+                                  _csrf = _m_csrf.group(1)
+                          if not _csrf:
+                              for _ck in _ac.cookies():
+                                  if "csrf" in _ck.get("name", "").lower() or "xsrf" in _ck.get("name", "").lower():
+                                      _csrf = _ck.get("value", "")
+                                      break
+                          print(f"  [ADOBE] CSRF token detected: {bool(_csrf)} (len={len(_csrf)})")
                           _save_res = _pg.evaluate(
-                              """async (payload) => {
-                                  const meta = document.querySelector('meta[name="csrf-token"]')?.content || '';
+                              """async ({payload, csrf}) => {
                                   const hdrs = {'Content-Type': 'application/json', 'Accept': 'application/json', 'X-Requested-With': 'XMLHttpRequest'};
-                                  if (meta) hdrs['X-CSRF-TOKEN'] = meta;
+                                  if (csrf) { hdrs['X-CSRF-TOKEN'] = csrf; hdrs['x-csrf-token'] = csrf; hdrs['X-XSRF-TOKEN'] = csrf; }
                                   const r = await fetch('/en/indexation/save?m=1', {method: 'POST', credentials: 'include', headers: hdrs, body: JSON.stringify(payload)});
                                   return {status: r.status, text: await r.text()};
                               }""",
-                              save_payload,
+                              {"payload": save_payload, "csrf": _csrf},
                           )
-                          if _save_res.get("status", 0) >= 400:
+                          if _save_res.get("status", 0) < 400:
+                              save_data = json.loads(_save_res["text"])
+                              if content_id not in save_data.get("successIds", []):
+                                  _ac.close(); _ab.close()
+                                  raise RuntimeError(f"Adobe indexation/save failed: {save_data}")
+                              _sub_res = _pg.evaluate(
+                                  """async ({payload, csrf}) => {
+                                      const hdrs = {'Content-Type': 'application/json', 'Accept': 'application/json', 'X-Requested-With': 'XMLHttpRequest'};
+                                      if (csrf) { hdrs['X-CSRF-TOKEN'] = csrf; hdrs['x-csrf-token'] = csrf; hdrs['X-XSRF-TOKEN'] = csrf; }
+                                      const r = await fetch('/en/content/submit?m=1', {method: 'POST', credentials: 'include', headers: hdrs, body: JSON.stringify(payload)});
+                                      return {status: r.status, text: await r.text()};
+                                  }""",
+                                  {"payload": submit_payload, "csrf": _csrf},
+                              )
                               _ac.close(); _ab.close()
-                              raise RuntimeError(f"Adobe browser indexation/save HTTP {_save_res.get('status')}: {_save_res.get('text','')[:200]}")
-                          save_data = json.loads(_save_res["text"])
-                          if content_id not in save_data.get("successIds", []):
-                              _ac.close(); _ab.close()
-                              raise RuntimeError(f"Adobe indexation/save failed: {save_data}")
-                          _sub_res = _pg.evaluate(
-                              """async (payload) => {
-                                  const meta = document.querySelector('meta[name="csrf-token"]')?.content || '';
-                                  const hdrs = {'Content-Type': 'application/json', 'Accept': 'application/json', 'X-Requested-With': 'XMLHttpRequest'};
-                                  if (meta) hdrs['X-CSRF-TOKEN'] = meta;
-                                  const r = await fetch('/en/content/submit?m=1', {method: 'POST', credentials: 'include', headers: hdrs, body: JSON.stringify(payload)});
-                                  return {status: r.status, text: await r.text()};
-                              }""",
-                              submit_payload,
-                          )
-                          _ac.close(); _ab.close()
-                          if _sub_res.get("status", 0) >= 400:
-                              raise RuntimeError(f"Adobe browser content/submit HTTP {_sub_res.get('status')}: {_sub_res.get('text','')[:200]}")
-                          sub_data = json.loads(_sub_res["text"])
-                          if content_id not in sub_data.get("successIds", []):
-                              raise RuntimeError(f"Adobe content/submit failed (check captcha/fields): {sub_data}")
+                              if _sub_res.get("status", 0) >= 400:
+                                  raise RuntimeError(f"Adobe browser content/submit HTTP {_sub_res.get('status')}: {_sub_res.get('text','')[:200]}")
+                              sub_data = json.loads(_sub_res["text"])
+                              if content_id not in sub_data.get("successIds", []):
+                                  raise RuntimeError(f"Adobe content/submit failed: {sub_data}")
+                          else:
+                              # Fallback: fill & submit directly via Adobe Stock Contributor UI (uses Adobe's own React CSRF!)
+                              print(f"  [ADOBE] Direct API returned {_save_res.get('status')} — submitting via Adobe UI form...")
+                              try:
+                                  _first_tile = _pg.locator("[data-t='content-tile'], .upload-tile, [class*='thumbnail'], [class*='UploadTile']").first
+                                  if _first_tile.count() > 0:
+                                      _first_tile.click(timeout=10000)
+                                      _pg.wait_for_timeout(1200)
+                                  _no_btn = _pg.locator("button:has-text('No')").first
+                                  if _no_btn.count() > 0 and _no_btn.is_visible():
+                                      _no_btn.click(timeout=5000)
+                                      _pg.wait_for_timeout(500)
+                                  _title_box = _pg.locator("textarea[data-t*='title'], textarea[name*='title'], textarea").first
+                                  _title_box.fill(title[:200], timeout=10000)
+                                  _pg.wait_for_timeout(500)
+                                  _kw_box = _pg.locator("textarea[data-t*='keyword'], input[placeholder*='keyword' i], textarea[placeholder*='keyword' i]").first
+                                  if _kw_box.count() > 0:
+                                      _kw_box.fill(", ".join(clean_kw), timeout=10000)
+                                      _kw_box.press("Enter")
+                                      _pg.wait_for_timeout(800)
+                                  if is_ai:
+                                      _ai_cb = _pg.locator("input[type='checkbox'][name*='ai' i], label:has-text('Created using generative AI')").first
+                                      if _ai_cb.count() > 0:
+                                          _ai_cb.click(timeout=5000)
+                                  _save_btn = _pg.locator("button:has-text('Save work')").first
+                                  if _save_btn.count() > 0 and _save_btn.is_enabled():
+                                      _save_btn.click(timeout=10000)
+                                      _pg.wait_for_timeout(2000)
+                                  _sub_btn = _pg.locator("button:has-text('Submit 1 file'), button:has-text('Submit')").first
+                                  _sub_btn.click(timeout=15000)
+                                  _pg.wait_for_timeout(1500)
+                                  _confirm_sub = _pg.locator("[role='dialog'] button:has-text('Submit'), button[data-t*='confirm-submit']").first
+                                  if _confirm_sub.count() > 0 and _confirm_sub.is_visible():
+                                      _confirm_sub.click(timeout=10000)
+                                      _pg.wait_for_timeout(3000)
+                                  _ac.close(); _ab.close()
+                                  print(f"  [ADOBE] UI form submission completed for content_id={content_id}")
+                              except Exception as _ui_exc:
+                                  send_error_screenshot("adobe", f"Adobe UI submit failed: {_ui_exc}", page=_pg)
+                                  _ac.close(); _ab.close()
+                                  raise RuntimeError(f"Adobe UI submit failed after API 403: {_ui_exc}")
                   else:
                       sr.raise_for_status()
                       save_data = sr.json()
@@ -2787,7 +2887,34 @@ jobs:
                           page.fill("input[name='password']", self.password)
                           page.click("button[type='submit']")
                           page.wait_for_timeout(5000)
-                      save_encrypted_session("pond5", ctx.storage_state())
+                      try:
+                          _p5_html_now = page.content()
+                          if not self.user_id:
+                              _b_info = (getattr(self, "_pw_cached_bal", None) or {}).get("info") or getattr(self, "_pw_cached_bal", None) or {}
+                              _uid = _b_info.get("userId") or _b_info.get("user_id") or _b_info.get("id")
+                              if _uid:
+                                  self.user_id = str(_uid)
+                          if not self.user_id:
+                              _mu = re.search(r"""["'](?:userId|user_id)["']\s*[:=]\s*["']?(\d{4,12})["']?""", _p5_html_now, re.I)
+                              if _mu:
+                                  self.user_id = _mu.group(1)
+                          if not self.account_username:
+                              _b_info = (getattr(self, "_pw_cached_bal", None) or {}).get("info") or getattr(self, "_pw_cached_bal", None) or {}
+                              if _b_info.get("username"):
+                                  self.account_username = str(_b_info["username"])
+                          if not self.account_username:
+                              _mun = re.search(r"""["']username["']\s*[:=]\s*["']([A-Za-z0-9_\.\-]{2,50})["']""", _p5_html_now, re.I)
+                              if _mun:
+                                  self.account_username = _mun.group(1)
+                      except Exception:
+                          pass
+                      _st_p5 = ctx.storage_state()
+                      if self.user_id:
+                          _st_p5["userId"] = self.user_id
+                      if self.account_username:
+                          _st_p5["username"] = self.account_username
+                      save_encrypted_session("pond5", _st_p5)
+                      print(f"  [POND5] Account identity synced: user_id={self.user_id or 'MISSING'} username={self.account_username or 'MISSING'}")
                       for c in ctx.cookies():
                           self.session.cookies.set(c["name"], c["value"], domain=c["domain"], path=c["path"])
                       browser.close()
@@ -2826,6 +2953,22 @@ jobs:
                   mime, _ = detect_mime_and_type(file_path.name)
                   ext = file_path.suffix.lstrip(".") or "mp4"
                   s3_key = f"media/{uuid.uuid4().hex}.{ext}"
+
+                  # Snapshot existing needs_edit IDs before S3 upload so we only pick the NEWLY uploaded item
+                  _existing_p5_ids = set()
+                  try:
+                      _pre_r = self.session.post(
+                          f"{self.BASE}/index.php?page=my_uploads",
+                          data={"prefs_submit": "1", "kux_filter_search": "", "status": "needs_edit", "in_public_bin": "", "max_per_page": "50", "media_type": ""},
+                          timeout=20,
+                      )
+                      if _pre_r.status_code < 400:
+                          _existing_p5_ids.update(re.findall(r"/edit-item/(\d+)", _pre_r.text))
+                  except Exception:
+                      pass
+                  if not self.user_id:
+                      raise RuntimeError("Pond5 user_id is empty — please re-import fresh Pond5 cookies or set POND5_USER/POND5_PASSWORD")
+                  print(f"  [POND5] Uploading to S3 for user_id={self.user_id} (existing needs_edit={len(_existing_p5_ids)})...")
 
                   # Step 1: AWS Cognito Identity Pool -> Temp Creds (HAR [716]-[719])
                   cog = boto3.client("cognito-identity", region_name="us-east-1")
@@ -2893,9 +3036,10 @@ jobs:
                               _mpg.wait_for_timeout(2500)
                               ids = re.findall(r"/edit-item/(\d+)", _mpg.content())
                               _mc.close(); _mb.close()
-                      if ids:
-                          item_id = ids[0]
-                          print(f"  [POND5] Processing finished! Found item_id={item_id} after {(_poll_i + 1) * 10}s")
+                      _fresh_ids = [x for x in ids if x not in _existing_p5_ids]
+                      if _fresh_ids:
+                          item_id = _fresh_ids[0]
+                          print(f"  [POND5] Processing finished! Found NEW item_id={item_id} after {(_poll_i + 1) * 10}s")
                           break
                       if _poll_i % 6 == 5:
                           print(f"  [POND5] Still processing on Pond5 server... ({(_poll_i + 1) * 10}s elapsed)")
@@ -2946,19 +3090,23 @@ jobs:
                               "after_submit": "u",
                               "_editor_request_id": uuid.uuid4().hex,
                           }
+                          _m_p5tok = re.search(r"""['"]X-Access-Token['"]\s*:\s*['"]([^'"]+)['"]""", unesc, re.I)
+                          _p5_tok = (_m_p5tok.group(1) if _m_p5tok else "") or self.session.headers.get("X-Access-Token") or self.session.headers.get("x-access-token") or ""
                           _p5_res = _ppg.evaluate(
-                              """async ({itemId, fields}) => {
+                              """async ({itemId, fields, accessTok}) => {
                                   const fd = new FormData();
                                   for (const [k, v] of Object.entries(fields)) fd.append(k, v);
+                                  const hdrs = {'X-Requested-With': 'XMLHttpRequest', 'Accept': 'application/json'};
+                                  if (accessTok) hdrs['X-Access-Token'] = accessTok;
                                   const r = await fetch(`/ajax/edit-item/${itemId}/save`, {
                                       method: 'POST',
                                       credentials: 'include',
-                                      headers: {'X-Requested-With': 'XMLHttpRequest'},
+                                      headers: hdrs,
                                       body: fd
                                   });
                                   return {status: r.status, text: await r.text()};
                               }""",
-                              {"itemId": str(item_id), "fields": plain_fields},
+                              {"itemId": str(item_id), "fields": plain_fields, "accessTok": _p5_tok},
                           )
                           _pc.close(); _pb.close()
                           if _p5_res.get("status", 0) >= 400:
@@ -4169,6 +4317,7 @@ jobs:
                               all_ok = False
                               site_results[site] = {"status": "failed", "error": str(exc)}
                               print(f"  [ERR] {site}: {exc}")
+                              send_error_screenshot(site, str(exc))
 
                       active_targets = [s for s in targets if s in ("adobe", "shutterstock", "pond5", "freepik", "vecteezy", "istock") and str(s).strip().lower() not in _up_locked and not _is_fmt_paused(s)]
                       all_targets_done = bool(active_targets) and all(
@@ -4428,6 +4577,50 @@ jobs:
                   print(f"[WARN] Telegram notify failed: {exc}")
 
 
+          def send_error_screenshot(site: str, err_msg: str, page=None) -> None:
+              """Capture a live browser screenshot on any upload/submit error and send to Telegram."""
+              try:
+                  shot_dir = Path("error_shots")
+                  shot_dir.mkdir(parents=True, exist_ok=True)
+                  shot_path = shot_dir / f"err_{site}_{int(time.time())}.png"
+                  if page is not None:
+                      page.screenshot(path=str(shot_path), full_page=False)
+                  else:
+                      _err_urls = {
+                          "adobe": "https://contributor.stock.adobe.com/en/uploads",
+                          "shutterstock": "https://submit.shutterstock.com/dashboard",
+                          "pond5": "https://www.pond5.com/index.php?page=my_uploads&status=needs_edit",
+                          "freepik": "https://contributor.freepik.com/files/under-revision",
+                          "vecteezy": "https://www.vecteezy.com/contributors/portfolio/pending",
+                          "istock": "https://esp.gettyimages.com/",
+                      }
+                      _u = _err_urls.get(site.lower())
+                      if not _u:
+                          return
+                      _saved = load_encrypted_session(site.lower())
+                      with sync_playwright() as _ep:
+                          _eb, _ec = create_antidetect_context(_ep)
+                          if _saved and _saved.get("cookies"):
+                              try:
+                                  _ec.add_cookies(_saved["cookies"])
+                              except Exception:
+                                  pass
+                          _epg = _ec.new_page()
+                          _epg.goto(_u, wait_until="domcontentloaded", timeout=45000)
+                          _epg.wait_for_timeout(3000)
+                          _epg.screenshot(path=str(shot_path), full_page=False)
+                          _ec.close(); _eb.close()
+                  if shot_path.exists():
+                      cap = (
+                          f"📸 <b>{site.title()} · Error Screenshot</b>\n"
+                          f"❌ <code>{html.escape(str(err_msg)[:360])}</code>\n"
+                          f"🕒 {datetime.now(DHAKA_TZ).strftime('%d %b %Y · %I:%M %p')}"
+                      )
+                      send_telegram_media(shot_path, cap)
+              except Exception as _se:
+                  print(f"  [WARN] Error screenshot failed for {site}: {_se}")
+
+
           def send_telegram_media(file_path: Path, caption: str) -> None:
               if not TG_BOT_TOKEN or not TG_CHAT_ID:
                   print("[TG] Skipped media: TG_BOT_TOKEN or TG_CHAT_ID secret is empty.")
@@ -4786,7 +4979,7 @@ jobs:
 
           IN_REVIEW_URLS: Dict[str, Tuple[str, str]] = {
               "adobe": ("Adobe Stock", "https://contributor.stock.adobe.com/en/uploads?tab=in_review"),
-              "shutterstock": ("Shutterstock", "https://submit.shutterstock.com/portfolio/pending"),
+              "shutterstock": ("Shutterstock", "https://submit.shutterstock.com/dashboard"),
               "pond5": ("Pond5", "https://www.pond5.com/index.php?page=my_uploads&status=pending"),
               "freepik": ("Freepik", "https://contributor.freepik.com/files/under-revision"),
               "vecteezy": ("Vecteezy", "https://www.vecteezy.com/contributors/portfolio/pending"),
@@ -5705,46 +5898,102 @@ jobs:
                   }
                   sr = self.session.post(f"{self.BASE}/indexation/save?m=1", json=save_payload, timeout=30)
                   if sr.status_code == 403:
-                      print("  [ADOBE] HTTP 403 on requests indexation/save — executing save & submit inside Playwright browser...")
+                      print("  [ADOBE] HTTP 403 on requests indexation/save — extracting real CSRF & submitting via Playwright browser...")
                       with sync_playwright() as _ap:
                           _ab, _ac = create_antidetect_context(_ap)
                           _ac.add_cookies(_requests_cookies_to_state(self.session)["cookies"])
                           _pg = _ac.new_page()
+                          _captured_csrf = {"val": ""}
+                          def _on_req(req):
+                              for hk, hv in (req.headers or {}).items():
+                                  if "csrf" in hk.lower() or "xsrf" in hk.lower():
+                                      if hv:
+                                          _captured_csrf["val"] = hv
+                          _pg.on("request", _on_req)
                           _pg.goto(f"{self.BASE}/uploads", wait_until="domcontentloaded", timeout=60000)
-                          _pg.wait_for_timeout(2500)
+                          _pg.wait_for_timeout(4000)
+                          _html_ad = _pg.content()
+                          _csrf = _captured_csrf["val"]
+                          if not _csrf:
+                              _m_csrf = re.search(r"""(?:csrf[_-]?token|csrfToken|xsrfToken)["']?\s*[:=]\s*["']([A-Za-z0-9_\-\.=+/]{12,})["']""", _html_ad, re.I)
+                              if _m_csrf:
+                                  _csrf = _m_csrf.group(1)
+                          if not _csrf:
+                              for _ck in _ac.cookies():
+                                  if "csrf" in _ck.get("name", "").lower() or "xsrf" in _ck.get("name", "").lower():
+                                      _csrf = _ck.get("value", "")
+                                      break
+                          print(f"  [ADOBE] CSRF token detected: {bool(_csrf)} (len={len(_csrf)})")
                           _save_res = _pg.evaluate(
-                              """async (payload) => {
-                                  const meta = document.querySelector('meta[name="csrf-token"]')?.content || '';
+                              """async ({payload, csrf}) => {
                                   const hdrs = {'Content-Type': 'application/json', 'Accept': 'application/json', 'X-Requested-With': 'XMLHttpRequest'};
-                                  if (meta) hdrs['X-CSRF-TOKEN'] = meta;
+                                  if (csrf) { hdrs['X-CSRF-TOKEN'] = csrf; hdrs['x-csrf-token'] = csrf; hdrs['X-XSRF-TOKEN'] = csrf; }
                                   const r = await fetch('/en/indexation/save?m=1', {method: 'POST', credentials: 'include', headers: hdrs, body: JSON.stringify(payload)});
                                   return {status: r.status, text: await r.text()};
                               }""",
-                              save_payload,
+                              {"payload": save_payload, "csrf": _csrf},
                           )
-                          if _save_res.get("status", 0) >= 400:
+                          if _save_res.get("status", 0) < 400:
+                              save_data = json.loads(_save_res["text"])
+                              if content_id not in save_data.get("successIds", []):
+                                  _ac.close(); _ab.close()
+                                  raise RuntimeError(f"Adobe indexation/save failed: {save_data}")
+                              _sub_res = _pg.evaluate(
+                                  """async ({payload, csrf}) => {
+                                      const hdrs = {'Content-Type': 'application/json', 'Accept': 'application/json', 'X-Requested-With': 'XMLHttpRequest'};
+                                      if (csrf) { hdrs['X-CSRF-TOKEN'] = csrf; hdrs['x-csrf-token'] = csrf; hdrs['X-XSRF-TOKEN'] = csrf; }
+                                      const r = await fetch('/en/content/submit?m=1', {method: 'POST', credentials: 'include', headers: hdrs, body: JSON.stringify(payload)});
+                                      return {status: r.status, text: await r.text()};
+                                  }""",
+                                  {"payload": submit_payload, "csrf": _csrf},
+                              )
                               _ac.close(); _ab.close()
-                              raise RuntimeError(f"Adobe browser indexation/save HTTP {_save_res.get('status')}: {_save_res.get('text','')[:200]}")
-                          save_data = json.loads(_save_res["text"])
-                          if content_id not in save_data.get("successIds", []):
-                              _ac.close(); _ab.close()
-                              raise RuntimeError(f"Adobe indexation/save failed: {save_data}")
-                          _sub_res = _pg.evaluate(
-                              """async (payload) => {
-                                  const meta = document.querySelector('meta[name="csrf-token"]')?.content || '';
-                                  const hdrs = {'Content-Type': 'application/json', 'Accept': 'application/json', 'X-Requested-With': 'XMLHttpRequest'};
-                                  if (meta) hdrs['X-CSRF-TOKEN'] = meta;
-                                  const r = await fetch('/en/content/submit?m=1', {method: 'POST', credentials: 'include', headers: hdrs, body: JSON.stringify(payload)});
-                                  return {status: r.status, text: await r.text()};
-                              }""",
-                              submit_payload,
-                          )
-                          _ac.close(); _ab.close()
-                          if _sub_res.get("status", 0) >= 400:
-                              raise RuntimeError(f"Adobe browser content/submit HTTP {_sub_res.get('status')}: {_sub_res.get('text','')[:200]}")
-                          sub_data = json.loads(_sub_res["text"])
-                          if content_id not in sub_data.get("successIds", []):
-                              raise RuntimeError(f"Adobe content/submit failed (check captcha/fields): {sub_data}")
+                              if _sub_res.get("status", 0) >= 400:
+                                  raise RuntimeError(f"Adobe browser content/submit HTTP {_sub_res.get('status')}: {_sub_res.get('text','')[:200]}")
+                              sub_data = json.loads(_sub_res["text"])
+                              if content_id not in sub_data.get("successIds", []):
+                                  raise RuntimeError(f"Adobe content/submit failed: {sub_data}")
+                          else:
+                              # Fallback: fill & submit directly via Adobe Stock Contributor UI (uses Adobe's own React CSRF!)
+                              print(f"  [ADOBE] Direct API returned {_save_res.get('status')} — submitting via Adobe UI form...")
+                              try:
+                                  _first_tile = _pg.locator("[data-t='content-tile'], .upload-tile, [class*='thumbnail'], [class*='UploadTile']").first
+                                  if _first_tile.count() > 0:
+                                      _first_tile.click(timeout=10000)
+                                      _pg.wait_for_timeout(1200)
+                                  _no_btn = _pg.locator("button:has-text('No')").first
+                                  if _no_btn.count() > 0 and _no_btn.is_visible():
+                                      _no_btn.click(timeout=5000)
+                                      _pg.wait_for_timeout(500)
+                                  _title_box = _pg.locator("textarea[data-t*='title'], textarea[name*='title'], textarea").first
+                                  _title_box.fill(title[:200], timeout=10000)
+                                  _pg.wait_for_timeout(500)
+                                  _kw_box = _pg.locator("textarea[data-t*='keyword'], input[placeholder*='keyword' i], textarea[placeholder*='keyword' i]").first
+                                  if _kw_box.count() > 0:
+                                      _kw_box.fill(", ".join(clean_kw), timeout=10000)
+                                      _kw_box.press("Enter")
+                                      _pg.wait_for_timeout(800)
+                                  if is_ai:
+                                      _ai_cb = _pg.locator("input[type='checkbox'][name*='ai' i], label:has-text('Created using generative AI')").first
+                                      if _ai_cb.count() > 0:
+                                          _ai_cb.click(timeout=5000)
+                                  _save_btn = _pg.locator("button:has-text('Save work')").first
+                                  if _save_btn.count() > 0 and _save_btn.is_enabled():
+                                      _save_btn.click(timeout=10000)
+                                      _pg.wait_for_timeout(2000)
+                                  _sub_btn = _pg.locator("button:has-text('Submit 1 file'), button:has-text('Submit')").first
+                                  _sub_btn.click(timeout=15000)
+                                  _pg.wait_for_timeout(1500)
+                                  _confirm_sub = _pg.locator("[role='dialog'] button:has-text('Submit'), button[data-t*='confirm-submit']").first
+                                  if _confirm_sub.count() > 0 and _confirm_sub.is_visible():
+                                      _confirm_sub.click(timeout=10000)
+                                      _pg.wait_for_timeout(3000)
+                                  _ac.close(); _ab.close()
+                                  print(f"  [ADOBE] UI form submission completed for content_id={content_id}")
+                              except Exception as _ui_exc:
+                                  send_error_screenshot("adobe", f"Adobe UI submit failed: {_ui_exc}", page=_pg)
+                                  _ac.close(); _ab.close()
+                                  raise RuntimeError(f"Adobe UI submit failed after API 403: {_ui_exc}")
                   else:
                       sr.raise_for_status()
                       save_data = sr.json()
@@ -6060,7 +6309,34 @@ jobs:
                           page.fill("input[name='password']", self.password)
                           page.click("button[type='submit']")
                           page.wait_for_timeout(5000)
-                      save_encrypted_session("pond5", ctx.storage_state())
+                      try:
+                          _p5_html_now = page.content()
+                          if not self.user_id:
+                              _b_info = (getattr(self, "_pw_cached_bal", None) or {}).get("info") or getattr(self, "_pw_cached_bal", None) or {}
+                              _uid = _b_info.get("userId") or _b_info.get("user_id") or _b_info.get("id")
+                              if _uid:
+                                  self.user_id = str(_uid)
+                          if not self.user_id:
+                              _mu = re.search(r"""["'](?:userId|user_id)["']\s*[:=]\s*["']?(\d{4,12})["']?""", _p5_html_now, re.I)
+                              if _mu:
+                                  self.user_id = _mu.group(1)
+                          if not self.account_username:
+                              _b_info = (getattr(self, "_pw_cached_bal", None) or {}).get("info") or getattr(self, "_pw_cached_bal", None) or {}
+                              if _b_info.get("username"):
+                                  self.account_username = str(_b_info["username"])
+                          if not self.account_username:
+                              _mun = re.search(r"""["']username["']\s*[:=]\s*["']([A-Za-z0-9_\.\-]{2,50})["']""", _p5_html_now, re.I)
+                              if _mun:
+                                  self.account_username = _mun.group(1)
+                      except Exception:
+                          pass
+                      _st_p5 = ctx.storage_state()
+                      if self.user_id:
+                          _st_p5["userId"] = self.user_id
+                      if self.account_username:
+                          _st_p5["username"] = self.account_username
+                      save_encrypted_session("pond5", _st_p5)
+                      print(f"  [POND5] Account identity synced: user_id={self.user_id or 'MISSING'} username={self.account_username or 'MISSING'}")
                       for c in ctx.cookies():
                           self.session.cookies.set(c["name"], c["value"], domain=c["domain"], path=c["path"])
                       browser.close()
@@ -6099,6 +6375,22 @@ jobs:
                   mime, _ = detect_mime_and_type(file_path.name)
                   ext = file_path.suffix.lstrip(".") or "mp4"
                   s3_key = f"media/{uuid.uuid4().hex}.{ext}"
+
+                  # Snapshot existing needs_edit IDs before S3 upload so we only pick the NEWLY uploaded item
+                  _existing_p5_ids = set()
+                  try:
+                      _pre_r = self.session.post(
+                          f"{self.BASE}/index.php?page=my_uploads",
+                          data={"prefs_submit": "1", "kux_filter_search": "", "status": "needs_edit", "in_public_bin": "", "max_per_page": "50", "media_type": ""},
+                          timeout=20,
+                      )
+                      if _pre_r.status_code < 400:
+                          _existing_p5_ids.update(re.findall(r"/edit-item/(\d+)", _pre_r.text))
+                  except Exception:
+                      pass
+                  if not self.user_id:
+                      raise RuntimeError("Pond5 user_id is empty — please re-import fresh Pond5 cookies or set POND5_USER/POND5_PASSWORD")
+                  print(f"  [POND5] Uploading to S3 for user_id={self.user_id} (existing needs_edit={len(_existing_p5_ids)})...")
 
                   # Step 1: AWS Cognito Identity Pool -> Temp Creds (HAR [716]-[719])
                   cog = boto3.client("cognito-identity", region_name="us-east-1")
@@ -6166,9 +6458,10 @@ jobs:
                               _mpg.wait_for_timeout(2500)
                               ids = re.findall(r"/edit-item/(\d+)", _mpg.content())
                               _mc.close(); _mb.close()
-                      if ids:
-                          item_id = ids[0]
-                          print(f"  [POND5] Processing finished! Found item_id={item_id} after {(_poll_i + 1) * 10}s")
+                      _fresh_ids = [x for x in ids if x not in _existing_p5_ids]
+                      if _fresh_ids:
+                          item_id = _fresh_ids[0]
+                          print(f"  [POND5] Processing finished! Found NEW item_id={item_id} after {(_poll_i + 1) * 10}s")
                           break
                       if _poll_i % 6 == 5:
                           print(f"  [POND5] Still processing on Pond5 server... ({(_poll_i + 1) * 10}s elapsed)")
@@ -6219,19 +6512,23 @@ jobs:
                               "after_submit": "u",
                               "_editor_request_id": uuid.uuid4().hex,
                           }
+                          _m_p5tok = re.search(r"""['"]X-Access-Token['"]\s*:\s*['"]([^'"]+)['"]""", unesc, re.I)
+                          _p5_tok = (_m_p5tok.group(1) if _m_p5tok else "") or self.session.headers.get("X-Access-Token") or self.session.headers.get("x-access-token") or ""
                           _p5_res = _ppg.evaluate(
-                              """async ({itemId, fields}) => {
+                              """async ({itemId, fields, accessTok}) => {
                                   const fd = new FormData();
                                   for (const [k, v] of Object.entries(fields)) fd.append(k, v);
+                                  const hdrs = {'X-Requested-With': 'XMLHttpRequest', 'Accept': 'application/json'};
+                                  if (accessTok) hdrs['X-Access-Token'] = accessTok;
                                   const r = await fetch(`/ajax/edit-item/${itemId}/save`, {
                                       method: 'POST',
                                       credentials: 'include',
-                                      headers: {'X-Requested-With': 'XMLHttpRequest'},
+                                      headers: hdrs,
                                       body: fd
                                   });
                                   return {status: r.status, text: await r.text()};
                               }""",
-                              {"itemId": str(item_id), "fields": plain_fields},
+                              {"itemId": str(item_id), "fields": plain_fields, "accessTok": _p5_tok},
                           )
                           _pc.close(); _pb.close()
                           if _p5_res.get("status", 0) >= 400:
@@ -7442,6 +7739,7 @@ jobs:
                               all_ok = False
                               site_results[site] = {"status": "failed", "error": str(exc)}
                               print(f"  [ERR] {site}: {exc}")
+                              send_error_screenshot(site, str(exc))
 
                       active_targets = [s for s in targets if s in ("adobe", "shutterstock", "pond5", "freepik", "vecteezy", "istock") and str(s).strip().lower() not in _up_locked and not _is_fmt_paused(s)]
                       all_targets_done = bool(active_targets) and all(
