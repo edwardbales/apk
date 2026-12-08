@@ -1491,7 +1491,7 @@ jobs:
 
           IN_REVIEW_URLS: Dict[str, Tuple[str, str]] = {
               "adobe": ("Adobe Stock", "https://contributor.stock.adobe.com/en/uploads?tab=in_review"),
-              "shutterstock": ("Shutterstock", "https://submit.shutterstock.com/portfolio/not_yet_reviewed"),
+              "shutterstock": ("Shutterstock", "https://submit.shutterstock.com/portfolio/pending"),
               "pond5": ("Pond5", "https://www.pond5.com/index.php?page=my_uploads&status=pending"),
               "freepik": ("Freepik", "https://contributor.freepik.com/files/under-revision"),
               "vecteezy": ("Vecteezy", "https://www.vecteezy.com/contributors/portfolio/pending"),
@@ -1642,6 +1642,11 @@ jobs:
 
           def fb_patch(path: str, payload: Dict[str, Any]) -> None:
               r = requests.patch(fb_url(path), json=payload, timeout=20)
+              r.raise_for_status()
+
+
+          def fb_delete(path: str) -> None:
+              r = requests.delete(fb_url(path), timeout=20)
               r.raise_for_status()
 
 
@@ -2316,7 +2321,7 @@ jobs:
                               pw_input.first.fill(self.password)
                               page.click("button[type='submit'], button[data-id='PasswordPage-ContinueButton']")
 
-                          page.wait_for_url("**/contributor.stock.adobe.com/**", timeout=60000)
+                          page.wait_for_url("**/contributor.stock.adobe.com/**", wait_until="domcontentloaded", timeout=130000)
 
                       for c in ctx.cookies():
                           self.session.cookies.set(c["name"], c["value"], domain=c["domain"], path=c["path"])
@@ -2807,10 +2812,18 @@ jobs:
                           timeout=30,
                       )
                       ids = re.findall(r"/edit-item/(\d+)", ur.text)
+                      if not ids:
+                          # Fallback: check newest needs_edit items without strict filename filter (Pond5 sometimes renames long 4K video stems)
+                          ur2 = self.session.post(
+                              f"{self.BASE}/index.php?page=my_uploads",
+                              data={"prefs_submit": "1", "kux_filter_search": "", "status": "needs_edit", "in_public_bin": "", "max_per_page": "20", "media_type": ""},
+                              timeout=30,
+                          )
+                          ids = re.findall(r"/edit-item/(\d+)", ur2.text)
                       if ids:
                           item_id = ids[0]
                           break
-                      time.sleep(6)
+                      time.sleep(10)
                   if not item_id:
                       raise TimeoutError("Pond5 my_uploads polling timed out")
 
@@ -4038,9 +4051,17 @@ jobs:
                           "completedAt": datetime.now(DHAKA_TZ).isoformat(),
                       })
 
-                      # Fail-safe R2 cleanup ONLY if EVERY unlocked target site succeeded
-                      if all_ok and all_targets_done and item.get("r2Key"):
-                          r2_delete(item["r2Key"])
+                      # Fail-safe R2 + Firebase permanent cleanup ONLY if EVERY unlocked target site succeeded
+                      if all_ok and all_targets_done:
+                          if item.get("r2Key"):
+                              r2_delete(item["r2Key"])
+                          if item.get("previewR2Key"):
+                              r2_delete(item["previewR2Key"])
+                          try:
+                              fb_delete(f"{qname}/{item_id}")
+                              print(f"  [CLEANUP] Permanently deleted {qname}/{item_id} from Firebase & R2 (all target sites submitted).")
+                          except Exception as _del_exc:
+                              print(f"  [WARN] Firebase delete failed for {qname}/{item_id}: {_del_exc}")
 
                       for _s_id, _s_res in site_results.items():
                           if str(_s_res.get("status", "")).lower() == "submitted":
@@ -4633,7 +4654,7 @@ jobs:
 
           IN_REVIEW_URLS: Dict[str, Tuple[str, str]] = {
               "adobe": ("Adobe Stock", "https://contributor.stock.adobe.com/en/uploads?tab=in_review"),
-              "shutterstock": ("Shutterstock", "https://submit.shutterstock.com/portfolio/not_yet_reviewed"),
+              "shutterstock": ("Shutterstock", "https://submit.shutterstock.com/portfolio/pending"),
               "pond5": ("Pond5", "https://www.pond5.com/index.php?page=my_uploads&status=pending"),
               "freepik": ("Freepik", "https://contributor.freepik.com/files/under-revision"),
               "vecteezy": ("Vecteezy", "https://www.vecteezy.com/contributors/portfolio/pending"),
@@ -4784,6 +4805,11 @@ jobs:
 
           def fb_patch(path: str, payload: Dict[str, Any]) -> None:
               r = requests.patch(fb_url(path), json=payload, timeout=20)
+              r.raise_for_status()
+
+
+          def fb_delete(path: str) -> None:
+              r = requests.delete(fb_url(path), timeout=20)
               r.raise_for_status()
 
 
@@ -5458,7 +5484,7 @@ jobs:
                               pw_input.first.fill(self.password)
                               page.click("button[type='submit'], button[data-id='PasswordPage-ContinueButton']")
 
-                          page.wait_for_url("**/contributor.stock.adobe.com/**", timeout=60000)
+                          page.wait_for_url("**/contributor.stock.adobe.com/**", wait_until="domcontentloaded", timeout=130000)
 
                       for c in ctx.cookies():
                           self.session.cookies.set(c["name"], c["value"], domain=c["domain"], path=c["path"])
@@ -5949,10 +5975,18 @@ jobs:
                           timeout=30,
                       )
                       ids = re.findall(r"/edit-item/(\d+)", ur.text)
+                      if not ids:
+                          # Fallback: check newest needs_edit items without strict filename filter (Pond5 sometimes renames long 4K video stems)
+                          ur2 = self.session.post(
+                              f"{self.BASE}/index.php?page=my_uploads",
+                              data={"prefs_submit": "1", "kux_filter_search": "", "status": "needs_edit", "in_public_bin": "", "max_per_page": "20", "media_type": ""},
+                              timeout=30,
+                          )
+                          ids = re.findall(r"/edit-item/(\d+)", ur2.text)
                       if ids:
                           item_id = ids[0]
                           break
-                      time.sleep(6)
+                      time.sleep(10)
                   if not item_id:
                       raise TimeoutError("Pond5 my_uploads polling timed out")
 
@@ -7180,9 +7214,17 @@ jobs:
                           "completedAt": datetime.now(DHAKA_TZ).isoformat(),
                       })
 
-                      # Fail-safe R2 cleanup ONLY if EVERY unlocked target site succeeded
-                      if all_ok and all_targets_done and item.get("r2Key"):
-                          r2_delete(item["r2Key"])
+                      # Fail-safe R2 + Firebase permanent cleanup ONLY if EVERY unlocked target site succeeded
+                      if all_ok and all_targets_done:
+                          if item.get("r2Key"):
+                              r2_delete(item["r2Key"])
+                          if item.get("previewR2Key"):
+                              r2_delete(item["previewR2Key"])
+                          try:
+                              fb_delete(f"{qname}/{item_id}")
+                              print(f"  [CLEANUP] Permanently deleted {qname}/{item_id} from Firebase & R2 (all target sites submitted).")
+                          except Exception as _del_exc:
+                              print(f"  [WARN] Firebase delete failed for {qname}/{item_id}: {_del_exc}")
 
                       for _s_id, _s_res in site_results.items():
                           if str(_s_res.get("status", "")).lower() == "submitted":
