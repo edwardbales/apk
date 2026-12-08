@@ -2420,13 +2420,6 @@ jobs:
                       "customMetadataFields": custom_fields,
                       "countryId": content.get("countryId", 50),
                   }]
-                  sr = self.session.post(f"{self.BASE}/indexation/save?m=1", json=save_payload, timeout=30)
-                  sr.raise_for_status()
-                  save_data = sr.json()
-                  if content_id not in save_data.get("successIds", []):
-                      raise RuntimeError(f"Adobe indexation/save failed: {save_data}")
-
-                  # Step 5: Submit for moderation (HAR [631])
                   submit_payload = {
                       "contentIdentifiers": [{
                           "id": content_id,
@@ -2437,11 +2430,60 @@ jobs:
                       "isResubmitting": False,
                       "keywordsMap": {str(content_id): clean_kw},
                   }
-                  sub_r = self.session.post(f"{self.BASE}/content/submit?m=1", json=submit_payload, timeout=30)
-                  sub_r.raise_for_status()
-                  sub_data = sub_r.json()
-                  if content_id not in sub_data.get("successIds", []):
-                      raise RuntimeError(f"Adobe content/submit failed (check captcha/fields): {sub_data}")
+                  sr = self.session.post(f"{self.BASE}/indexation/save?m=1", json=save_payload, timeout=30)
+                  if sr.status_code == 403:
+                      print("  [ADOBE] HTTP 403 on requests indexation/save — executing save & submit inside Playwright browser...")
+                      with sync_playwright() as _ap:
+                          _ab, _ac = create_antidetect_context(_ap)
+                          _ac.add_cookies(_requests_cookies_to_state(self.session)["cookies"])
+                          _pg = _ac.new_page()
+                          _pg.goto(f"{self.BASE}/uploads", wait_until="domcontentloaded", timeout=60000)
+                          _pg.wait_for_timeout(2500)
+                          _save_res = _pg.evaluate(
+                              """async (payload) => {
+                                  const meta = document.querySelector('meta[name="csrf-token"]')?.content || '';
+                                  const hdrs = {'Content-Type': 'application/json', 'Accept': 'application/json', 'X-Requested-With': 'XMLHttpRequest'};
+                                  if (meta) hdrs['X-CSRF-TOKEN'] = meta;
+                                  const r = await fetch('/en/indexation/save?m=1', {method: 'POST', credentials: 'include', headers: hdrs, body: JSON.stringify(payload)});
+                                  return {status: r.status, text: await r.text()};
+                              }""",
+                              save_payload,
+                          )
+                          if _save_res.get("status", 0) >= 400:
+                              _ac.close(); _ab.close()
+                              raise RuntimeError(f"Adobe browser indexation/save HTTP {_save_res.get('status')}: {_save_res.get('text','')[:200]}")
+                          save_data = json.loads(_save_res["text"])
+                          if content_id not in save_data.get("successIds", []):
+                              _ac.close(); _ab.close()
+                              raise RuntimeError(f"Adobe indexation/save failed: {save_data}")
+                          _sub_res = _pg.evaluate(
+                              """async (payload) => {
+                                  const meta = document.querySelector('meta[name="csrf-token"]')?.content || '';
+                                  const hdrs = {'Content-Type': 'application/json', 'Accept': 'application/json', 'X-Requested-With': 'XMLHttpRequest'};
+                                  if (meta) hdrs['X-CSRF-TOKEN'] = meta;
+                                  const r = await fetch('/en/content/submit?m=1', {method: 'POST', credentials: 'include', headers: hdrs, body: JSON.stringify(payload)});
+                                  return {status: r.status, text: await r.text()};
+                              }""",
+                              submit_payload,
+                          )
+                          _ac.close(); _ab.close()
+                          if _sub_res.get("status", 0) >= 400:
+                              raise RuntimeError(f"Adobe browser content/submit HTTP {_sub_res.get('status')}: {_sub_res.get('text','')[:200]}")
+                          sub_data = json.loads(_sub_res["text"])
+                          if content_id not in sub_data.get("successIds", []):
+                              raise RuntimeError(f"Adobe content/submit failed (check captcha/fields): {sub_data}")
+                  else:
+                      sr.raise_for_status()
+                      save_data = sr.json()
+                      if content_id not in save_data.get("successIds", []):
+                          raise RuntimeError(f"Adobe indexation/save failed: {save_data}")
+
+                      # Step 5: Submit for moderation (HAR [631])
+                      sub_r = self.session.post(f"{self.BASE}/content/submit?m=1", json=submit_payload, timeout=30)
+                      sub_r.raise_for_status()
+                      sub_data = sub_r.json()
+                      if content_id not in sub_data.get("successIds", []):
+                          raise RuntimeError(f"Adobe content/submit failed (check captcha/fields): {sub_data}")
 
                   return {"status": "submitted", "id": content_id, "uuid": upload_uuid}
 
@@ -2817,10 +2859,11 @@ jobs:
                       },
                   )
 
-                  # Step 3: Poll my_uploads for processed item_id (HAR [1659])
+                  # Step 3: Poll my_uploads up to 12 mins for Pond5 server-side video/asset processing (with 403 Playwright fallback)
                   item_id = None
                   stem = file_path.stem
-                  for _ in range(45):
+                  print(f"  [POND5] Uploaded to S3 — waiting for Pond5 processing ({file_path.name})...")
+                  for _poll_i in range(72):
                       ur = self.session.post(
                           f"{self.BASE}/index.php?page=my_uploads",
                           data={
@@ -2833,69 +2876,136 @@ jobs:
                           },
                           timeout=30,
                       )
-                      ids = re.findall(r"/edit-item/(\d+)", ur.text)
-                      if not ids:
-                          # Fallback: check newest needs_edit items without strict filename filter (Pond5 sometimes renames long 4K video stems)
+                      ids = re.findall(r"/edit-item/(\d+)", ur.text) if ur.status_code < 400 else []
+                      if not ids and ur.status_code < 400:
                           ur2 = self.session.post(
                               f"{self.BASE}/index.php?page=my_uploads",
                               data={"prefs_submit": "1", "kux_filter_search": "", "status": "needs_edit", "in_public_bin": "", "max_per_page": "20", "media_type": ""},
                               timeout=30,
                           )
-                          ids = re.findall(r"/edit-item/(\d+)", ur2.text)
+                          ids = re.findall(r"/edit-item/(\d+)", ur2.text) if ur2.status_code < 400 else []
+                      if not ids and ur.status_code == 403:
+                          with sync_playwright() as _mp:
+                              _mb, _mc = create_antidetect_context(_mp)
+                              _mc.add_cookies(_requests_cookies_to_state(self.session)["cookies"])
+                              _mpg = _mc.new_page()
+                              _mpg.goto(f"{self.BASE}/index.php?page=my_uploads&status=needs_edit", wait_until="domcontentloaded", timeout=60000)
+                              _mpg.wait_for_timeout(2500)
+                              ids = re.findall(r"/edit-item/(\d+)", _mpg.content())
+                              _mc.close(); _mb.close()
                       if ids:
                           item_id = ids[0]
+                          print(f"  [POND5] Processing finished! Found item_id={item_id} after {(_poll_i + 1) * 10}s")
                           break
+                      if _poll_i % 6 == 5:
+                          print(f"  [POND5] Still processing on Pond5 server... ({(_poll_i + 1) * 10}s elapsed)")
                       time.sleep(10)
                   if not item_id:
                       raise TimeoutError("Pond5 my_uploads polling timed out")
 
-                  # Step 4: Load edit-item page to extract CSRF token & keyword_snapshot (HAR [1770])
-                  er = self.session.get(f"{self.BASE}/edit-item/{item_id}", timeout=30)
-                  er.raise_for_status()
-                  unesc = html.unescape(er.text)
-
-                  tok_m = re.search(r'"name"\s*:\s*"token"\s*,\s*"value"\s*:\s*"([^"]+)"', unesc)
-                  ks_m = re.search(r'"name"\s*:\s*"keyword_snapshot"\s*,\s*"value"\s*:\s*"([^"]+)"', unesc)
-                  form_token = tok_m.group(1) if tok_m else ""
-                  keyword_snapshot = ks_m.group(1) if ks_m else ""
-
-                  # Step 5: Save & Submit for Review (HAR [1882])
+                  # Step 4 & 5: Load edit-item & submit (with Playwright Cloudflare fallback on HTTP 403)
                   kw_str = ",".join([k.strip() for k in keywords if k.strip()][:40])
-                  form_fields = {
-                      "token": (None, form_token),
-                      "submit_what": (None, "Save and Submit for Review"),
-                      "single_use_license": (None, "f"),
-                      "keyword_snapshot": (None, keyword_snapshot),
-                      "name": (None, title[:200]),
-                      "description": (None, (description or title)[:500]),
-                      "media_created_at_int_yyyy": (None, "-1"),
-                      "media_created_at_int_mm": (None, "-1"),
-                      "media_created_at_int_dd": (None, "-1"),
-                      "location_city": (None, ""),
-                      "location_country": (None, ""),
-                      "media_source": (None, ""),
-                      "includes_audio": (None, includes_audio),
-                      "seamless_looping": (None, seamless_looping),
-                      "pricing_logic": (None, "auto"),
-                      "price": (None, str(price)),
-                      "pricing_manual1": (None, str(price)),
-                      "free_clip": (None, "no"),
-                      "keywords": (None, kw_str),
-                      "tagskeywords": (None, kw_str),
-                      "use_textarea": (None, "on"),
-                      "notes_for_you": (None, ""),
-                      "curator_note": (None, ""),
-                      "after_submit": (None, "u"),
-                      "_editor_request_id": (None, uuid.uuid4().hex),
-                  }
-                  sr = self.session.post(
-                      f"{self.BASE}/ajax/edit-item/{item_id}/save",
-                      files=form_fields,
-                      headers={"Referer": f"{self.BASE}/edit-item/{item_id}"},
-                      timeout=30,
-                  )
-                  sr.raise_for_status()
-                  res_json = sr.json()
+                  er = self.session.get(f"{self.BASE}/edit-item/{item_id}", timeout=30)
+                  if er.status_code == 403:
+                      print(f"  [POND5] HTTP 403 on requests /edit-item/{item_id} — submitting inside Playwright browser...")
+                      with sync_playwright() as _pp:
+                          _pb, _pc = create_antidetect_context(_pp)
+                          _pc.add_cookies(_requests_cookies_to_state(self.session)["cookies"])
+                          _ppg = _pc.new_page()
+                          _ppg.goto(f"{self.BASE}/edit-item/{item_id}", wait_until="domcontentloaded", timeout=60000)
+                          _ppg.wait_for_timeout(3000)
+                          unesc = html.unescape(_ppg.content())
+                          tok_m = re.search(r'"name"\s*:\s*"token"\s*,\s*"value"\s*:\s*"([^"]+)"', unesc)
+                          ks_m = re.search(r'"name"\s*:\s*"keyword_snapshot"\s*,\s*"value"\s*:\s*"([^"]+)"', unesc)
+                          form_token = tok_m.group(1) if tok_m else ""
+                          keyword_snapshot = ks_m.group(1) if ks_m else ""
+                          plain_fields = {
+                              "token": form_token,
+                              "submit_what": "Save and Submit for Review",
+                              "single_use_license": "f",
+                              "keyword_snapshot": keyword_snapshot,
+                              "name": title[:200],
+                              "description": (description or title)[:500],
+                              "media_created_at_int_yyyy": "-1",
+                              "media_created_at_int_mm": "-1",
+                              "media_created_at_int_dd": "-1",
+                              "location_city": "",
+                              "location_country": "",
+                              "media_source": "",
+                              "includes_audio": includes_audio,
+                              "seamless_looping": seamless_looping,
+                              "pricing_logic": "auto",
+                              "price": str(price),
+                              "pricing_manual1": str(price),
+                              "free_clip": "no",
+                              "keywords": kw_str,
+                              "tagskeywords": kw_str,
+                              "use_textarea": "on",
+                              "notes_for_you": "",
+                              "curator_note": "",
+                              "after_submit": "u",
+                              "_editor_request_id": uuid.uuid4().hex,
+                          }
+                          _p5_res = _ppg.evaluate(
+                              """async ({itemId, fields}) => {
+                                  const fd = new FormData();
+                                  for (const [k, v] of Object.entries(fields)) fd.append(k, v);
+                                  const r = await fetch(`/ajax/edit-item/${itemId}/save`, {
+                                      method: 'POST',
+                                      credentials: 'include',
+                                      headers: {'X-Requested-With': 'XMLHttpRequest'},
+                                      body: fd
+                                  });
+                                  return {status: r.status, text: await r.text()};
+                              }""",
+                              {"itemId": str(item_id), "fields": plain_fields},
+                          )
+                          _pc.close(); _pb.close()
+                          if _p5_res.get("status", 0) >= 400:
+                              raise RuntimeError(f"Pond5 browser save HTTP {_p5_res.get('status')}: {_p5_res.get('text','')[:200]}")
+                          res_json = json.loads(_p5_res["text"])
+                  else:
+                      er.raise_for_status()
+                      unesc = html.unescape(er.text)
+                      tok_m = re.search(r'"name"\s*:\s*"token"\s*,\s*"value"\s*:\s*"([^"]+)"', unesc)
+                      ks_m = re.search(r'"name"\s*:\s*"keyword_snapshot"\s*,\s*"value"\s*:\s*"([^"]+)"', unesc)
+                      form_token = tok_m.group(1) if tok_m else ""
+                      keyword_snapshot = ks_m.group(1) if ks_m else ""
+                      form_fields = {
+                          "token": (None, form_token),
+                          "submit_what": (None, "Save and Submit for Review"),
+                          "single_use_license": (None, "f"),
+                          "keyword_snapshot": (None, keyword_snapshot),
+                          "name": (None, title[:200]),
+                          "description": (None, (description or title)[:500]),
+                          "media_created_at_int_yyyy": (None, "-1"),
+                          "media_created_at_int_mm": (None, "-1"),
+                          "media_created_at_int_dd": (None, "-1"),
+                          "location_city": (None, ""),
+                          "location_country": (None, ""),
+                          "media_source": (None, ""),
+                          "includes_audio": (None, includes_audio),
+                          "seamless_looping": (None, seamless_looping),
+                          "pricing_logic": (None, "auto"),
+                          "price": (None, str(price)),
+                          "pricing_manual1": (None, str(price)),
+                          "free_clip": (None, "no"),
+                          "keywords": (None, kw_str),
+                          "tagskeywords": (None, kw_str),
+                          "use_textarea": (None, "on"),
+                          "notes_for_you": (None, ""),
+                          "curator_note": (None, ""),
+                          "after_submit": (None, "u"),
+                          "_editor_request_id": (None, uuid.uuid4().hex),
+                      }
+                      sr = self.session.post(
+                          f"{self.BASE}/ajax/edit-item/{item_id}/save",
+                          files=form_fields,
+                          headers={"Referer": f"{self.BASE}/edit-item/{item_id}"},
+                          timeout=30,
+                      )
+                      sr.raise_for_status()
+                      res_json = sr.json()
                   if res_json.get("has_error"):
                       raise RuntimeError(f"Pond5 save/submit returned error: {res_json}")
 
@@ -5583,13 +5693,6 @@ jobs:
                       "customMetadataFields": custom_fields,
                       "countryId": content.get("countryId", 50),
                   }]
-                  sr = self.session.post(f"{self.BASE}/indexation/save?m=1", json=save_payload, timeout=30)
-                  sr.raise_for_status()
-                  save_data = sr.json()
-                  if content_id not in save_data.get("successIds", []):
-                      raise RuntimeError(f"Adobe indexation/save failed: {save_data}")
-
-                  # Step 5: Submit for moderation (HAR [631])
                   submit_payload = {
                       "contentIdentifiers": [{
                           "id": content_id,
@@ -5600,11 +5703,60 @@ jobs:
                       "isResubmitting": False,
                       "keywordsMap": {str(content_id): clean_kw},
                   }
-                  sub_r = self.session.post(f"{self.BASE}/content/submit?m=1", json=submit_payload, timeout=30)
-                  sub_r.raise_for_status()
-                  sub_data = sub_r.json()
-                  if content_id not in sub_data.get("successIds", []):
-                      raise RuntimeError(f"Adobe content/submit failed (check captcha/fields): {sub_data}")
+                  sr = self.session.post(f"{self.BASE}/indexation/save?m=1", json=save_payload, timeout=30)
+                  if sr.status_code == 403:
+                      print("  [ADOBE] HTTP 403 on requests indexation/save — executing save & submit inside Playwright browser...")
+                      with sync_playwright() as _ap:
+                          _ab, _ac = create_antidetect_context(_ap)
+                          _ac.add_cookies(_requests_cookies_to_state(self.session)["cookies"])
+                          _pg = _ac.new_page()
+                          _pg.goto(f"{self.BASE}/uploads", wait_until="domcontentloaded", timeout=60000)
+                          _pg.wait_for_timeout(2500)
+                          _save_res = _pg.evaluate(
+                              """async (payload) => {
+                                  const meta = document.querySelector('meta[name="csrf-token"]')?.content || '';
+                                  const hdrs = {'Content-Type': 'application/json', 'Accept': 'application/json', 'X-Requested-With': 'XMLHttpRequest'};
+                                  if (meta) hdrs['X-CSRF-TOKEN'] = meta;
+                                  const r = await fetch('/en/indexation/save?m=1', {method: 'POST', credentials: 'include', headers: hdrs, body: JSON.stringify(payload)});
+                                  return {status: r.status, text: await r.text()};
+                              }""",
+                              save_payload,
+                          )
+                          if _save_res.get("status", 0) >= 400:
+                              _ac.close(); _ab.close()
+                              raise RuntimeError(f"Adobe browser indexation/save HTTP {_save_res.get('status')}: {_save_res.get('text','')[:200]}")
+                          save_data = json.loads(_save_res["text"])
+                          if content_id not in save_data.get("successIds", []):
+                              _ac.close(); _ab.close()
+                              raise RuntimeError(f"Adobe indexation/save failed: {save_data}")
+                          _sub_res = _pg.evaluate(
+                              """async (payload) => {
+                                  const meta = document.querySelector('meta[name="csrf-token"]')?.content || '';
+                                  const hdrs = {'Content-Type': 'application/json', 'Accept': 'application/json', 'X-Requested-With': 'XMLHttpRequest'};
+                                  if (meta) hdrs['X-CSRF-TOKEN'] = meta;
+                                  const r = await fetch('/en/content/submit?m=1', {method: 'POST', credentials: 'include', headers: hdrs, body: JSON.stringify(payload)});
+                                  return {status: r.status, text: await r.text()};
+                              }""",
+                              submit_payload,
+                          )
+                          _ac.close(); _ab.close()
+                          if _sub_res.get("status", 0) >= 400:
+                              raise RuntimeError(f"Adobe browser content/submit HTTP {_sub_res.get('status')}: {_sub_res.get('text','')[:200]}")
+                          sub_data = json.loads(_sub_res["text"])
+                          if content_id not in sub_data.get("successIds", []):
+                              raise RuntimeError(f"Adobe content/submit failed (check captcha/fields): {sub_data}")
+                  else:
+                      sr.raise_for_status()
+                      save_data = sr.json()
+                      if content_id not in save_data.get("successIds", []):
+                          raise RuntimeError(f"Adobe indexation/save failed: {save_data}")
+
+                      # Step 5: Submit for moderation (HAR [631])
+                      sub_r = self.session.post(f"{self.BASE}/content/submit?m=1", json=submit_payload, timeout=30)
+                      sub_r.raise_for_status()
+                      sub_data = sub_r.json()
+                      if content_id not in sub_data.get("successIds", []):
+                          raise RuntimeError(f"Adobe content/submit failed (check captcha/fields): {sub_data}")
 
                   return {"status": "submitted", "id": content_id, "uuid": upload_uuid}
 
@@ -5980,10 +6132,11 @@ jobs:
                       },
                   )
 
-                  # Step 3: Poll my_uploads for processed item_id (HAR [1659])
+                  # Step 3: Poll my_uploads up to 12 mins for Pond5 server-side video/asset processing (with 403 Playwright fallback)
                   item_id = None
                   stem = file_path.stem
-                  for _ in range(45):
+                  print(f"  [POND5] Uploaded to S3 — waiting for Pond5 processing ({file_path.name})...")
+                  for _poll_i in range(72):
                       ur = self.session.post(
                           f"{self.BASE}/index.php?page=my_uploads",
                           data={
@@ -5996,69 +6149,136 @@ jobs:
                           },
                           timeout=30,
                       )
-                      ids = re.findall(r"/edit-item/(\d+)", ur.text)
-                      if not ids:
-                          # Fallback: check newest needs_edit items without strict filename filter (Pond5 sometimes renames long 4K video stems)
+                      ids = re.findall(r"/edit-item/(\d+)", ur.text) if ur.status_code < 400 else []
+                      if not ids and ur.status_code < 400:
                           ur2 = self.session.post(
                               f"{self.BASE}/index.php?page=my_uploads",
                               data={"prefs_submit": "1", "kux_filter_search": "", "status": "needs_edit", "in_public_bin": "", "max_per_page": "20", "media_type": ""},
                               timeout=30,
                           )
-                          ids = re.findall(r"/edit-item/(\d+)", ur2.text)
+                          ids = re.findall(r"/edit-item/(\d+)", ur2.text) if ur2.status_code < 400 else []
+                      if not ids and ur.status_code == 403:
+                          with sync_playwright() as _mp:
+                              _mb, _mc = create_antidetect_context(_mp)
+                              _mc.add_cookies(_requests_cookies_to_state(self.session)["cookies"])
+                              _mpg = _mc.new_page()
+                              _mpg.goto(f"{self.BASE}/index.php?page=my_uploads&status=needs_edit", wait_until="domcontentloaded", timeout=60000)
+                              _mpg.wait_for_timeout(2500)
+                              ids = re.findall(r"/edit-item/(\d+)", _mpg.content())
+                              _mc.close(); _mb.close()
                       if ids:
                           item_id = ids[0]
+                          print(f"  [POND5] Processing finished! Found item_id={item_id} after {(_poll_i + 1) * 10}s")
                           break
+                      if _poll_i % 6 == 5:
+                          print(f"  [POND5] Still processing on Pond5 server... ({(_poll_i + 1) * 10}s elapsed)")
                       time.sleep(10)
                   if not item_id:
                       raise TimeoutError("Pond5 my_uploads polling timed out")
 
-                  # Step 4: Load edit-item page to extract CSRF token & keyword_snapshot (HAR [1770])
-                  er = self.session.get(f"{self.BASE}/edit-item/{item_id}", timeout=30)
-                  er.raise_for_status()
-                  unesc = html.unescape(er.text)
-
-                  tok_m = re.search(r'"name"\s*:\s*"token"\s*,\s*"value"\s*:\s*"([^"]+)"', unesc)
-                  ks_m = re.search(r'"name"\s*:\s*"keyword_snapshot"\s*,\s*"value"\s*:\s*"([^"]+)"', unesc)
-                  form_token = tok_m.group(1) if tok_m else ""
-                  keyword_snapshot = ks_m.group(1) if ks_m else ""
-
-                  # Step 5: Save & Submit for Review (HAR [1882])
+                  # Step 4 & 5: Load edit-item & submit (with Playwright Cloudflare fallback on HTTP 403)
                   kw_str = ",".join([k.strip() for k in keywords if k.strip()][:40])
-                  form_fields = {
-                      "token": (None, form_token),
-                      "submit_what": (None, "Save and Submit for Review"),
-                      "single_use_license": (None, "f"),
-                      "keyword_snapshot": (None, keyword_snapshot),
-                      "name": (None, title[:200]),
-                      "description": (None, (description or title)[:500]),
-                      "media_created_at_int_yyyy": (None, "-1"),
-                      "media_created_at_int_mm": (None, "-1"),
-                      "media_created_at_int_dd": (None, "-1"),
-                      "location_city": (None, ""),
-                      "location_country": (None, ""),
-                      "media_source": (None, ""),
-                      "includes_audio": (None, includes_audio),
-                      "seamless_looping": (None, seamless_looping),
-                      "pricing_logic": (None, "auto"),
-                      "price": (None, str(price)),
-                      "pricing_manual1": (None, str(price)),
-                      "free_clip": (None, "no"),
-                      "keywords": (None, kw_str),
-                      "tagskeywords": (None, kw_str),
-                      "use_textarea": (None, "on"),
-                      "notes_for_you": (None, ""),
-                      "curator_note": (None, ""),
-                      "after_submit": (None, "u"),
-                      "_editor_request_id": (None, uuid.uuid4().hex),
-                  }
-                  sr = self.session.post(
-                      f"{self.BASE}/ajax/edit-item/{item_id}/save",
-                      files=form_fields,
-                      headers={"Referer": f"{self.BASE}/edit-item/{item_id}"},
-                      timeout=30,
-                  )
-                  sr.raise_for_status()
-                  res_json = sr.json()
+                  er = self.session.get(f"{self.BASE}/edit-item/{item_id}", timeout=30)
+                  if er.status_code == 403:
+                      print(f"  [POND5] HTTP 403 on requests /edit-item/{item_id} — submitting inside Playwright browser...")
+                      with sync_playwright() as _pp:
+                          _pb, _pc = create_antidetect_context(_pp)
+                          _pc.add_cookies(_requests_cookies_to_state(self.session)["cookies"])
+                          _ppg = _pc.new_page()
+                          _ppg.goto(f"{self.BASE}/edit-item/{item_id}", wait_until="domcontentloaded", timeout=60000)
+                          _ppg.wait_for_timeout(3000)
+                          unesc = html.unescape(_ppg.content())
+                          tok_m = re.search(r'"name"\s*:\s*"token"\s*,\s*"value"\s*:\s*"([^"]+)"', unesc)
+                          ks_m = re.search(r'"name"\s*:\s*"keyword_snapshot"\s*,\s*"value"\s*:\s*"([^"]+)"', unesc)
+                          form_token = tok_m.group(1) if tok_m else ""
+                          keyword_snapshot = ks_m.group(1) if ks_m else ""
+                          plain_fields = {
+                              "token": form_token,
+                              "submit_what": "Save and Submit for Review",
+                              "single_use_license": "f",
+                              "keyword_snapshot": keyword_snapshot,
+                              "name": title[:200],
+                              "description": (description or title)[:500],
+                              "media_created_at_int_yyyy": "-1",
+                              "media_created_at_int_mm": "-1",
+                              "media_created_at_int_dd": "-1",
+                              "location_city": "",
+                              "location_country": "",
+                              "media_source": "",
+                              "includes_audio": includes_audio,
+                              "seamless_looping": seamless_looping,
+                              "pricing_logic": "auto",
+                              "price": str(price),
+                              "pricing_manual1": str(price),
+                              "free_clip": "no",
+                              "keywords": kw_str,
+                              "tagskeywords": kw_str,
+                              "use_textarea": "on",
+                              "notes_for_you": "",
+                              "curator_note": "",
+                              "after_submit": "u",
+                              "_editor_request_id": uuid.uuid4().hex,
+                          }
+                          _p5_res = _ppg.evaluate(
+                              """async ({itemId, fields}) => {
+                                  const fd = new FormData();
+                                  for (const [k, v] of Object.entries(fields)) fd.append(k, v);
+                                  const r = await fetch(`/ajax/edit-item/${itemId}/save`, {
+                                      method: 'POST',
+                                      credentials: 'include',
+                                      headers: {'X-Requested-With': 'XMLHttpRequest'},
+                                      body: fd
+                                  });
+                                  return {status: r.status, text: await r.text()};
+                              }""",
+                              {"itemId": str(item_id), "fields": plain_fields},
+                          )
+                          _pc.close(); _pb.close()
+                          if _p5_res.get("status", 0) >= 400:
+                              raise RuntimeError(f"Pond5 browser save HTTP {_p5_res.get('status')}: {_p5_res.get('text','')[:200]}")
+                          res_json = json.loads(_p5_res["text"])
+                  else:
+                      er.raise_for_status()
+                      unesc = html.unescape(er.text)
+                      tok_m = re.search(r'"name"\s*:\s*"token"\s*,\s*"value"\s*:\s*"([^"]+)"', unesc)
+                      ks_m = re.search(r'"name"\s*:\s*"keyword_snapshot"\s*,\s*"value"\s*:\s*"([^"]+)"', unesc)
+                      form_token = tok_m.group(1) if tok_m else ""
+                      keyword_snapshot = ks_m.group(1) if ks_m else ""
+                      form_fields = {
+                          "token": (None, form_token),
+                          "submit_what": (None, "Save and Submit for Review"),
+                          "single_use_license": (None, "f"),
+                          "keyword_snapshot": (None, keyword_snapshot),
+                          "name": (None, title[:200]),
+                          "description": (None, (description or title)[:500]),
+                          "media_created_at_int_yyyy": (None, "-1"),
+                          "media_created_at_int_mm": (None, "-1"),
+                          "media_created_at_int_dd": (None, "-1"),
+                          "location_city": (None, ""),
+                          "location_country": (None, ""),
+                          "media_source": (None, ""),
+                          "includes_audio": (None, includes_audio),
+                          "seamless_looping": (None, seamless_looping),
+                          "pricing_logic": (None, "auto"),
+                          "price": (None, str(price)),
+                          "pricing_manual1": (None, str(price)),
+                          "free_clip": (None, "no"),
+                          "keywords": (None, kw_str),
+                          "tagskeywords": (None, kw_str),
+                          "use_textarea": (None, "on"),
+                          "notes_for_you": (None, ""),
+                          "curator_note": (None, ""),
+                          "after_submit": (None, "u"),
+                          "_editor_request_id": (None, uuid.uuid4().hex),
+                      }
+                      sr = self.session.post(
+                          f"{self.BASE}/ajax/edit-item/{item_id}/save",
+                          files=form_fields,
+                          headers={"Referer": f"{self.BASE}/edit-item/{item_id}"},
+                          timeout=30,
+                      )
+                      sr.raise_for_status()
+                      res_json = sr.json()
                   if res_json.get("has_error"):
                       raise RuntimeError(f"Pond5 save/submit returned error: {res_json}")
 
