@@ -84,9 +84,6 @@ on:
           - android_mobile
   repository_dispatch:
     types: [stock-upload, stock-automation]
-  schedule:
-    - cron: "0 4 * * *"  # Daily at 10:00 AM BDT (04:00 UTC)
-
 concurrency:
   group: stock-content-studio-automation-${{ github.ref }}
   cancel-in-progress: true
@@ -220,7 +217,9 @@ jobs:
                 $it = $prop.Value
                 if (-not $it) { continue }
                 $st = "$($it.status)".ToLower()
-                if ($st -ne "pending" -and $st -ne "partial_failed") { continue }
+                $rc = 0
+                try { $rc = [int]$it.retryCount } catch { $rc = 0 }
+                if ($st -ne "pending" -and $st -ne "partial_failed" -and -not ($st -eq "failed" -and $rc -lt 3)) { continue }
                 $ct = "$($it.contentType)".ToUpper()
                 $fn = "$($it.fileName)".ToLower()
                 if ($ct -eq "VECTOR" -or $fn -match '\.(ai|svg|eps)$') {
@@ -1084,14 +1083,14 @@ jobs:
           MAX_FILES_PER_RUN = int(os.getenv("MAX_FILES_PER_RUN", "5") or "5")
           ALL_SITES = ["adobe", "shutterstock", "pond5", "freepik"]  # Vecteezy paused until upload HAR is provided
           PLATFORM_SUPPORT = {
-              "PHOTO": {"adobe", "shutterstock", "pond5", "freepik", "vecteezy"},
-              "VECTOR": {"adobe", "shutterstock", "pond5", "freepik", "vecteezy"},
+              "PHOTO": {"adobe", "shutterstock", "pond5", "freepik", "vecteezy", "istock"},
+              "VECTOR": {"adobe", "shutterstock", "pond5", "freepik", "vecteezy", "istock"},
               "PSD": {"pond5", "freepik", "vecteezy"},
-              "VIDEO": {"adobe", "shutterstock", "pond5", "freepik", "vecteezy"},
-              "MOTION": {"adobe", "shutterstock", "pond5", "freepik", "vecteezy"},
+              "VIDEO": {"adobe", "shutterstock", "pond5", "freepik", "vecteezy", "istock"},
+              "MOTION": {"adobe", "shutterstock", "pond5", "freepik", "vecteezy", "istock"},
               "AUDIO": {"pond5"},
           }
-          AI_BLOCKED_PLATFORMS = {"shutterstock", "pond5"}
+          AI_BLOCKED_PLATFORMS = {"shutterstock", "pond5", "istock"}
 
 
           def filter_safe_targets(requested_targets: List[str], content_type: str, is_ai: bool) -> List[str]:
@@ -1490,6 +1489,91 @@ jobs:
               return datetime.now(DHAKA_TZ).strftime("%d %b %Y · %I:%M %p")
 
 
+          IN_REVIEW_URLS: Dict[str, Tuple[str, str]] = {
+              "adobe": ("Adobe Stock", "https://contributor.stock.adobe.com/en/uploads?tab=in_review"),
+              "shutterstock": ("Shutterstock", "https://submit.shutterstock.com/portfolio/not_yet_reviewed"),
+              "pond5": ("Pond5", "https://www.pond5.com/index.php?page=my_uploads&status=pending"),
+              "freepik": ("Freepik", "https://contributor.freepik.com/files/under-revision"),
+              "vecteezy": ("Vecteezy", "https://www.vecteezy.com/contributors/portfolio/pending"),
+              "istock": ("iStock", "https://esp.gettyimages.com/"),
+          }
+
+
+          def capture_in_review_proofs_and_video(submitted_counts: Dict[str, int]) -> Optional[Path]:
+              """Opens Playwright with saved cookies, visits IP check + every submitted site's In Review page, sends per-site confirmation screenshots to Telegram, and returns the full H.264 MP4 recording."""
+              active_sites = [(s, cnt) for s, cnt in submitted_counts.items() if cnt > 0 and s in IN_REVIEW_URLS]
+              if not active_sites:
+                  return None
+              vid_dir = Path("videos") / f"in_review_tour_{int(time.time())}"
+              vid_dir.mkdir(parents=True, exist_ok=True)
+              webm_path: Optional[Path] = None
+              try:
+                  with sync_playwright() as pw:
+                      browser, ctx = create_antidetect_context(pw, record_video_dir=str(vid_dir))
+                      page = ctx.new_page()
+                      try:
+                          page.goto("https://browserleaks.com/ip", wait_until="domcontentloaded", timeout=25000)
+                          page.wait_for_timeout(3000)
+                      except Exception:
+                          pass
+
+                      for site_id, cnt in active_sites:
+                          site_label, review_url = IN_REVIEW_URLS[site_id]
+                          try:
+                              saved = load_encrypted_session(site_id)
+                              if saved and saved.get("cookies"):
+                                  ctx.add_cookies(saved["cookies"])
+                          except Exception as ce:
+                              print(f"[IN-REVIEW] Cookie load note for {site_id}: {ce}")
+                          try:
+                              print(f"[IN-REVIEW] Capturing {site_label} In Review proof -> {review_url}")
+                              page.goto(review_url, wait_until="domcontentloaded", timeout=45000)
+                              try:
+                                  page.wait_for_load_state("networkidle", timeout=12000)
+                              except Exception:
+                                  pass
+                              page.wait_for_timeout(4500)
+                              try:
+                                  page.mouse.wheel(0, 220)
+                                  page.wait_for_timeout(1500)
+                                  page.mouse.wheel(0, -220)
+                                  page.wait_for_timeout(1000)
+                              except Exception:
+                                  pass
+                              shot = vid_dir / f"in_review_{site_id}_{int(time.time())}.png"
+                              page.screenshot(path=str(shot), full_page=False)
+                              cap = (
+                                  f"📸 <b>{site_label} · In Review Confirmation</b>\n"
+                                  f"✅ সাবমিটেড ফাইল: {cnt} টি\n"
+                                  f"🔗 <code>{html.escape(page.url[:120])}</code>\n"
+                                  f"🕒 {fmt_dhaka_now()}"
+                              )
+                              send_telegram_media(shot, cap)
+                          except Exception as se:
+                              print(f"[IN-REVIEW] Capture failed for {site_id}: {se}")
+                      try:
+                          vobj = page.video
+                          ctx.close()
+                          browser.close()
+                          if vobj:
+                              webm_path = Path(vobj.path())
+                      except Exception:
+                          try:
+                              ctx.close()
+                              browser.close()
+                          except Exception:
+                              pass
+              except Exception as exc:
+                  print(f"[IN-REVIEW] Tour recording error: {exc}")
+              if not webm_path or not webm_path.exists():
+                  cands = sorted(vid_dir.glob("*.webm"), key=lambda x: x.stat().st_size, reverse=True)
+                  if cands:
+                      webm_path = cands[0]
+              if webm_path and webm_path.exists() and webm_path.stat().st_size > 1000:
+                  return convert_webm_to_mp4(webm_path)
+              return None
+
+
           def record_session_proof_video() -> Optional[Path]:
               """Records a short BrowserLeaks IP & fingerprint verification clip via Playwright and converts to H.264 MP4."""
               import subprocess
@@ -1595,6 +1679,8 @@ jobs:
                   return mime or "audio/mpeg", "audio"
               if ext in (".eps", ".svg", ".ai"):
                   return mime or "application/postscript", "vector"
+              if ext == ".zip":
+                  return "application/zip", "vector"
               return mime or "image/jpeg", "photo"
 
 
@@ -3146,6 +3232,23 @@ jobs:
 
           # ==============================================================================
 
+
+
+          class IStockClient:
+              """iStock / Getty Images ESP contributor client (ready for HAR endpoint drop-in)."""
+              BASE = "https://esp.gettyimages.com"
+
+              def __init__(self, email: str, password: str):
+                  self.email = email
+                  self.password = password
+                  self.session = requests.Session()
+
+              def login(self) -> bool:
+                  raise RuntimeError("iStock ESP HAR endpoints pending — provide iStock HAR file to activate auto-login & upload")
+
+              def upload_and_submit(self, file_path: Path, title: str, keywords: List[str], content_type: str = "VECTOR") -> Dict[str, Any]:
+                  raise RuntimeError("iStock ESP HAR endpoints pending — provide iStock HAR file to activate upload")
+
           # ==============================================================================
           # AUTO VECTOR CONVERTER (Illustrator CC .ai / .svg / .eps -> EPS 10 + 3000px RGB JPG)
           # ==============================================================================
@@ -3168,17 +3271,18 @@ jobs:
                       return p
               return None
 
-          def prepare_vector_package(local_file: Path, item: Dict[str, Any]) -> Path:
+          def prepare_vector_package(local_file: Path, item: Dict[str, Any]) -> Dict[str, Path]:
               """
               If local_file is .ai / .svg / .eps and autoConvertVector is enabled (default True):
                 1. Downloads paired previewUrl (if uploaded via Smart Archive Import).
                 2. Converts Illustrator CC (.ai) or .svg -> Universal EPS 10 (<stem>.eps) accepted by Adobe, Shutterstock, Freepik, Pond5 & Vecteezy.
-                3. Generates a crisp 3000px RGB JPG preview (<stem>.jpg, 300 DPI, Q95) for sites requiring JPG pairs (Freepik, Pond5).
+                   Already-valid .eps files are preserved intact (never degraded by Inkscape re-import).
+                3. Generates a crisp 3000px RGB JPG preview (<stem>.jpg, 300 DPI, Q95, >= 4.2 MP) for sites requiring JPG pairs (Freepik, Pond5).
               """
               import shutil, subprocess
               ext = local_file.suffix.lower()
               if ext not in (".ai", ".svg", ".eps"):
-                  return local_file
+                  return {"editable": local_file, "eps10": local_file}
 
               # Download user-provided previewUrl if present
               prev_url = str(item.get("previewUrl") or "").strip()
@@ -3191,129 +3295,255 @@ jobs:
                       print(f"  [WARN] Could not download paired previewUrl: {exc}")
 
               if item.get("autoConvertVector") is False:
-                  return local_file
+                  return {"editable": local_file, "eps10": local_file}
 
               inkscape_bin = _find_inkscape()
               gs_bin = _find_gs()
-              out_eps = local_file.with_suffix(".eps")
+              orig_file = local_file
+              eps10_file = local_file
+              eps10_dir = local_file.parent / "eps10_out"
 
-              # Step 1: Pure-Vector Expand + Outline (Text-to-Path & Stroke-to-Path, ZERO Rasterization) -> Universal EPS 10
-              if ext in (".ai", ".svg", ".eps"):
+              # Helper: detect whether an .eps file is newer than EPS 10 (e.g. Illustrator CS/CC v11-29 or PostScript Level 3)
+              def _needs_eps10_downgrade(eps_path: Path) -> Tuple[bool, str]:
+                  try:
+                      with open(eps_path, "rb") as fh:
+                          head = fh.read(65536).decode("latin-1", errors="ignore")
+                      m_ai = re.search(r"Adobe Illustrator(?:\(R\))?\s+(\d+)(?:\.(\d+))?", head, re.I)
+                      if m_ai:
+                          ver_maj = int(m_ai.group(1))
+                          ver_min = m_ai.group(2) or "0"
+                          if ver_maj > 10:
+                              return True, f"Illustrator {ver_maj}.{ver_min} (CC/CS)"
+                          return False, f"Illustrator {ver_maj}.{ver_min} (EPS 10 compatible)"
+                      m_ll = re.search(r"%%LanguageLevel:\s*(\d+)", head, re.I)
+                      if m_ll and int(m_ll.group(1)) >= 3:
+                          return True, f"PostScript Level {m_ll.group(1)}"
+                      if re.search(r"%AI(?:1[1-9]|2[0-9]|3[0-9])_", head):
+                          return True, "Illustrator CC header"
+                      return False, "EPS 10 / Level 2 compatible"
+                  except Exception:
+                      return False, "unknown EPS header"
+
+              # Step 1: Convert .ai / .svg / EPS CC -> Universal EPS 10 (keep already-valid EPS 10 intact!)
+              if ext in (".ai", ".svg"):
                   converted = False
-                  target_eps = out_eps if ext in (".ai", ".svg") else local_file.with_name(local_file.stem + "_outlined.eps")
+                  eps10_dir.mkdir(parents=True, exist_ok=True)
+                  target_eps = eps10_dir / f"{local_file.stem}.eps"
                   if inkscape_bin:
-                      # 1a. Full pure-vector Expand + Outline via Inkscape CLI actions (--export-ignore-filters prevents rasterization!)
+                      # 1a. Pure-vector Expand + Outline via Inkscape CLI (pass --export-filename outside --actions so Windows C:\ colons never break parsing!)
                       try:
-                          actions_str = (
-                              f"select-all:all;object-to-path;object-stroke-to-path;"
-                              f"export-type:eps;export-ps-level:2;export-text-to-path;export-ignore-filters;"
-                              f"export-filename:{target_eps};export-do"
+                          actions_str = "select-all:all;object-to-path;object-stroke-to-path;export-do"
+                          res = subprocess.run(
+                              [
+                                  inkscape_bin, str(local_file),
+                                  "--export-type=eps", "--export-ps-level=2",
+                                  "--export-text-to-path", "--export-ignore-filters",
+                                  f"--export-filename={target_eps}",
+                                  f"--actions={actions_str}",
+                              ],
+                              capture_output=True, text=True, timeout=120,
                           )
-                          subprocess.run(
-                              [inkscape_bin, str(local_file), f"--actions={actions_str}"],
-                              check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120,
-                          )
-                          if target_eps.exists() and target_eps.stat().st_size > 1000:
+                          if res.returncode == 0 and target_eps.exists() and target_eps.stat().st_size > 1000:
                               converted = True
                               print(f"  [VEC] Pure-Vector Expand+Outline -> Universal EPS 10 ({target_eps.name}, {target_eps.stat().st_size} bytes, zero-raster)")
+                          else:
+                              err_tail = (res.stderr or "").strip()[-200:]
+                              print(f"  [WARN] Inkscape full expand actions fallback (rc={res.returncode}): {err_tail}")
                       except Exception as exc:
                           print(f"  [WARN] Inkscape full expand actions fallback: {exc}")
 
-                      # 1b. Fallback: Text-to-Path + Ignore Filters (still 100% pure vector, zero rasterization)
+                      # 1b. Fallback: Text-to-Path + Ignore Filters (100% pure vector, zero rasterization)
                       if not converted:
                           try:
-                              subprocess.run(
+                              res = subprocess.run(
                                   [
                                       inkscape_bin, str(local_file),
                                       "--export-type=eps", "--export-ps-level=2",
                                       "--export-text-to-path", "--export-ignore-filters",
                                       f"--export-filename={target_eps}",
                                   ],
-                                  check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120,
+                                  capture_output=True, text=True, timeout=120,
                               )
-                              if target_eps.exists() and target_eps.stat().st_size > 1000:
+                              if res.returncode == 0 and target_eps.exists() and target_eps.stat().st_size > 1000:
                                   converted = True
                                   print(f"  [VEC] Text-to-Path pure-vector EPS 10 ({target_eps.name}, zero-raster)")
+                              else:
+                                  err_tail = (res.stderr or "").strip()[-200:]
+                                  print(f"  [WARN] Inkscape EPS export failed (rc={res.returncode}): {err_tail}")
                           except Exception as exc:
                               print(f"  [WARN] Inkscape EPS export failed: {exc}")
 
                   if not converted and gs_bin and ext == ".ai":
                       try:
-                          subprocess.run(
-                              [gs_bin, "-dBATCH", "-dNOPAUSE", "-dNOCACHE", "-dNoOutputFonts", "-sDEVICE=eps2write", f"-sOutputFile={target_eps}", str(local_file)],
-                              check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120,
+                          res = subprocess.run(
+                              [gs_bin, "-dBATCH", "-dNOPAUSE", "-dNOCACHE", "-dLanguageLevel=2", "-dNoOutputFonts", "-sDEVICE=eps2write", f"-sOutputFile={target_eps}", str(local_file)],
+                              capture_output=True, text=True, timeout=120,
                           )
-                          if target_eps.exists() and target_eps.stat().st_size > 1000:
+                          if res.returncode == 0 and target_eps.exists() and target_eps.stat().st_size > 1000:
                               converted = True
-                              print(f"  [VEC] Ghostscript outlined EPS ({target_eps.name}, NoOutputFonts)")
+                              print(f"  [VEC] Ghostscript outlined EPS 10 ({target_eps.name}, NoOutputFonts)")
+                          else:
+                              err_tail = (res.stderr or "").strip()[-200:]
+                              print(f"  [WARN] Ghostscript EPS conversion failed (rc={res.returncode}): {err_tail}")
                       except Exception as exc:
                           print(f"  [WARN] Ghostscript EPS conversion failed: {exc}")
 
                   if converted:
-                      if target_eps != out_eps:
-                          shutil.move(str(target_eps), str(out_eps))
-                      local_file = out_eps
+                      eps10_file = target_eps
+              elif ext == ".eps":
+                  need_conv, eps_reason = _needs_eps10_downgrade(local_file)
+                  if need_conv:
+                      print(f"  [VEC] Detected {eps_reason} in {local_file.name} -> converting to Universal EPS 10 (PS Level 2)...")
+                      converted = False
+                      eps10_dir.mkdir(parents=True, exist_ok=True)
+                      target_eps = eps10_dir / f"{local_file.stem}.eps"
+                      # Prefer Ghostscript eps2write first for EPS CC (native PostScript Level 3 -> Level 2 + outlined fonts + exact EPSCrop)
+                      if gs_bin:
+                          try:
+                              res = subprocess.run(
+                                  [
+                                      gs_bin, "-dSAFER", "-dBATCH", "-dNOPAUSE", "-dNOCACHE",
+                                      "-dEPSCrop", "-dLanguageLevel=2", "-dNoOutputFonts",
+                                      "-sDEVICE=eps2write", f"-sOutputFile={target_eps}", str(local_file),
+                                  ],
+                                  capture_output=True, text=True, timeout=120,
+                              )
+                              if res.returncode == 0 and target_eps.exists() and target_eps.stat().st_size > 1000:
+                                  converted = True
+                                  print(f"  [VEC] EPS CC -> Universal EPS 10 via Ghostscript ({target_eps.stat().st_size} bytes, Level 2, outlined)")
+                              else:
+                                  err_tail = (res.stderr or "").strip()[-200:]
+                                  print(f"  [WARN] Ghostscript EPS CC downgrade failed (rc={res.returncode}): {err_tail}")
+                          except Exception as exc:
+                              print(f"  [WARN] Ghostscript EPS CC downgrade failed: {exc}")
+
+                      # Fallback: Inkscape EPS Level 2 export
+                      if not converted and inkscape_bin:
+                          try:
+                              res = subprocess.run(
+                                  [
+                                      inkscape_bin, str(local_file),
+                                      "--export-type=eps", "--export-ps-level=2",
+                                      "--export-text-to-path", "--export-ignore-filters",
+                                      f"--export-filename={target_eps}",
+                                  ],
+                                  capture_output=True, text=True, timeout=120,
+                              )
+                              if res.returncode == 0 and target_eps.exists() and target_eps.stat().st_size > 1000:
+                                  converted = True
+                                  print(f"  [VEC] EPS CC -> Universal EPS 10 via Inkscape ({target_eps.stat().st_size} bytes, zero-raster)")
+                              else:
+                                  err_tail = (res.stderr or "").strip()[-200:]
+                                  print(f"  [WARN] Inkscape EPS CC downgrade failed (rc={res.returncode}): {err_tail}")
+                          except Exception as exc:
+                              print(f"  [WARN] Inkscape EPS CC downgrade failed: {exc}")
+
+                      if converted:
+                          eps10_file = target_eps
+                          print(f"  [VEC] Dual-file ready: Editable CC ({orig_file.name}) + Expanded EPS 10 (eps10_out/{eps10_file.name})")
+                      else:
+                          target_eps.unlink(missing_ok=True)
+                  else:
+                      print(f"  [VEC] Existing EPS already {eps_reason} ({local_file.name}, preserved intact)")
 
               # Step 2: Generate High-Res 3000px RGB JPG Preview (for Freepik, Pond5, etc.)
+              # For .eps, prefer Ghostscript native PostScript renderer first (faster & preserves Illustrator artboard/effects), fallback to Inkscape.
+              # For .ai/.svg, prefer Inkscape first, fallback to Ghostscript.
               if not jpg_path.exists():
-                  if inkscape_bin:
+                  def _render_jpg_gs(src: Path) -> bool:
+                      if not gs_bin or src.suffix.lower() not in (".eps", ".ai"):
+                          return False
                       try:
-                          tmp_png = local_file.with_suffix(".preview_tmp.png")
-                          subprocess.run(
-                              [inkscape_bin, str(local_file), "--export-type=png", "--export-width=3000", "--export-background=#ffffff", "--export-background-opacity=1.0", f"--export-filename={tmp_png}"],
-                              check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120,
+                          res = subprocess.run(
+                              [gs_bin, "-dSAFER", "-dBATCH", "-dNOPAUSE", "-dEPSCrop", "-sDEVICE=jpeg", "-r300", "-dJPEGQ=95", f"-sOutputFile={jpg_path}", str(src)],
+                              capture_output=True, text=True, timeout=120,
                           )
-                          if tmp_png.exists() and tmp_png.stat().st_size > 1000:
+                          if res.returncode == 0 and jpg_path.exists() and jpg_path.stat().st_size > 1000:
+                              print(f"  [VEC] Generated 300 DPI JPG preview via Ghostscript: {jpg_path.name}")
+                              return True
+                          err_tail = (res.stderr or "").strip()[-200:]
+                          print(f"  [WARN] Ghostscript JPG preview failed (rc={res.returncode}): {err_tail}")
+                      except Exception as exc:
+                          print(f"  [WARN] Ghostscript JPG preview failed: {exc}")
+                      return False
+
+                  def _render_jpg_inkscape(src: Path) -> bool:
+                      if not inkscape_bin:
+                          return False
+                      tmp_png = src.with_suffix(".preview_tmp.png")
+                      try:
+                          res = subprocess.run(
+                              [inkscape_bin, str(src), "--export-type=png", "--export-width=3000", "--export-background=#ffffff", "--export-background-opacity=1.0", f"--export-filename={tmp_png}"],
+                              capture_output=True, text=True, timeout=120,
+                          )
+                          if res.returncode == 0 and tmp_png.exists() and tmp_png.stat().st_size > 1000:
                               from PIL import Image
                               with Image.open(tmp_png) as im:
                                   im.convert("RGB").save(jpg_path, format="JPEG", quality=95, subsampling=0, dpi=(300, 300))
-                              tmp_png.unlink(missing_ok=True)
-                              print(f"  [VEC] Generated 3000px RGB JPG preview: {jpg_path.name} ({jpg_path.stat().st_size} bytes)")
+                              print(f"  [VEC] Generated 3000px RGB JPG preview via Inkscape: {jpg_path.name} ({jpg_path.stat().st_size} bytes)")
+                              return True
+                          err_tail = (res.stderr or "").strip()[-200:]
+                          print(f"  [WARN] Inkscape JPG preview failed (rc={res.returncode}): {err_tail}")
                       except Exception as exc:
                           print(f"  [WARN] Inkscape JPG preview failed: {exc}")
-                  if not jpg_path.exists() and gs_bin:
-                      try:
-                          subprocess.run(
-                              [gs_bin, "-dSAFER", "-dBATCH", "-dNOPAUSE", "-dEPSCrop", "-sDEVICE=jpeg", "-r300", "-dJPEGQ=95", f"-sOutputFile={jpg_path}", str(local_file)],
-                              check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120,
-                          )
-                          if jpg_path.exists() and jpg_path.stat().st_size > 1000:
-                              print(f"  [VEC] Generated 300 DPI JPG preview via Ghostscript: {jpg_path.name}")
-                      except Exception as exc:
-                          print(f"  [WARN] Ghostscript JPG preview failed: {exc}")
+                      finally:
+                          tmp_png.unlink(missing_ok=True)
+                      return False
 
-              # Step 3: Universal Microstock Compliance Check (Shutterstock / Vecteezy / Adobe >= 4 MP, < 45 MB)
+                  if local_file.suffix.lower() == ".eps":
+                      if not _render_jpg_gs(local_file):
+                          _render_jpg_inkscape(local_file)
+                  else:
+                      if not _render_jpg_inkscape(local_file):
+                          _render_jpg_gs(local_file)
+
+              # Step 3: Universal Microstock Compliance Check (Shutterstock / Vecteezy / Adobe >= 4 MP, RGB, < 45 MB)
               try:
                   # 3a. Verify EPS file size (< 45 MB universal safe limit for Adobe 45MB, Vecteezy 50MB, Freepik 80MB, Shutterstock 100MB)
-                  eps_mb = local_file.stat().st_size / (1024 * 1024)
+                  eps_mb = eps10_file.stat().st_size / (1024 * 1024)
                   if eps_mb > 45.0:
                       print(f"  [WARN] Vector EPS is {eps_mb:.1f} MB (exceeds Adobe 45 MB / Vecteezy 50 MB safe limit)")
                   else:
                       print(f"  [VEC] Universal EPS size OK: {eps_mb:.2f} MB (safe for Adobe/Shutterstock/Vecteezy/Freepik)")
 
-                  # 3b. Verify JPG preview is >= 4.2 MP (min 2050x2050px) and < 40 MB RGB for Shutterstock/Vecteezy/Freepik
+                  # 3b. Verify JPG preview is RGB, >= 4.2 MP (min 2050x2050px), and < 40 MB for Shutterstock/Vecteezy/Freepik
                   if jpg_path.exists():
                       from PIL import Image
                       with Image.open(jpg_path) as im:
                           w, h = im.size
                           mp = (w * h) / 1_000_000.0
+                          needs_resave = False
+                          if im.mode != "RGB":
+                              orig_mode = im.mode
+                              im = im.convert("RGB")
+                              needs_resave = True
+                              print(f"  [VEC] Converted JPG preview to RGB (was {orig_mode})")
                           if mp < 4.2:
                               import math
                               scale = math.sqrt(4.5 / max(mp, 0.01))
                               nw, nh = int(round(w * scale)), int(round(h * scale))
                               im = im.convert("RGB").resize((nw, nh), Image.LANCZOS)
-                              im.save(jpg_path, format="JPEG", quality=95, subsampling=0, dpi=(300, 300))
+                              needs_resave = True
                               print(f"  [VEC] Upscaled JPG preview {w}x{h} ({mp:.2f} MP) -> {nw}x{nh} ({(nw*nh)/1e6:.2f} MP) to pass 4MP min")
+                          if needs_resave:
+                              im.save(jpg_path, format="JPEG", quality=95, subsampling=0, dpi=(300, 300))
                           # Compress slightly only if > 40 MB
                           jpg_mb = jpg_path.stat().st_size / (1024 * 1024)
                           if jpg_mb > 40.0:
                               im.convert("RGB").save(jpg_path, format="JPEG", quality=88, optimize=True, dpi=(300, 300))
                               jpg_mb = jpg_path.stat().st_size / (1024 * 1024)
-                          print(f"  [VEC] Universal JPG preview OK: {im.size[0]}x{im.size[1]} ({(im.size[0]*im.size[1])/1e6:.2f} MP, {jpg_mb:.2f} MB)")
+                          print(f"  [VEC] Universal JPG preview OK: {im.size[0]}x{im.size[1]} RGB ({(im.size[0]*im.size[1])/1e6:.2f} MP, {jpg_mb:.2f} MB)")
               except Exception as chk_exc:
                   print(f"  [WARN] Vector compliance check skipped: {chk_exc}")
 
-              return local_file
+              # Mirror paired JPG preview next to eps10_file so sites using eps10_file also find <stem>.jpg
+              if eps10_file != orig_file and jpg_path.exists():
+                  try:
+                      shutil.copy2(str(jpg_path), str(eps10_file.with_suffix(".jpg")))
+                  except Exception as cp_exc:
+                      print(f"  [WARN] Could not copy JPG preview to eps10 dir: {cp_exc}")
+
+              return {"editable": orig_file, "eps10": eps10_file}
 
 
 
@@ -3532,7 +3762,7 @@ jobs:
                       if not isinstance(item, dict):
                           continue
                       st_low = str(item.get("status", "")).lower()
-                      is_retryable_partial = (st_low == "partial_failed" and int(item.get("retryCount", 0) or 0) < 3)
+                      is_retryable_partial = (st_low in ("partial_failed", "failed") and int(item.get("retryCount", 0) or 0) < 3)
                       if st_low != target_status and not is_retryable_partial:
                           continue
                       if CONTENT_FILTER and CONTENT_FILTER not in str(item.get("contentType", "")).lower():
@@ -3563,13 +3793,22 @@ jobs:
                       send_telegram(idle_msg)
                   return
 
-              # Prioritize pinned items first, then Auto Mix Mode (round-robin across Vector/Photo/Video/Template/Audio)
+              # Respect scheduledDate (Asia/Dhaka YYYY-MM-DD): hold future-pinned items until their date, prioritize due/today pinned items first
+              _today_bd = datetime.now(timezone(timedelta(hours=6))).strftime("%Y-%m-%d")
+              _due_items = []
+              for _tup in items_to_process:
+                  _sd = str(_tup[2].get("scheduledDate") or _tup[2].get("pinnedDate") or "").strip()[:10]
+                  if len(_sd) == 10 and _sd[4] == "-" and _sd[7] == "-" and _sd > _today_bd:
+                      continue
+                  _due_items.append(_tup)
+              items_to_process = _due_items
               pinned_items = sorted(
-                  [t for t in items_to_process if t[2].get("pinned")],
-                  key=lambda tup: int(tup[2].get("pinnedAt") or tup[2].get("createdAt") or 0),
+                  [t for t in items_to_process if t[2].get("pinned") or (str(t[2].get("scheduledDate") or "").strip()[:10] <= _today_bd and bool(str(t[2].get("scheduledDate") or "").strip()))],
+                  key=lambda tup: (str(tup[2].get("scheduledDate") or "9999-12-31")[:10], int(tup[2].get("pinnedAt") or tup[2].get("createdAt") or 0)),
               )
+              _pinned_ids = {id(t) for t in pinned_items}
               regular_items = sorted(
-                  [t for t in items_to_process if not t[2].get("pinned")],
+                  [t for t in items_to_process if id(t) not in _pinned_ids],
                   key=lambda tup: int(tup[2].get("createdAt") or 0),
               )
               buckets: Dict[str, List[Tuple[str, str, Dict[str, Any]]]] = defaultdict(list)
@@ -3601,6 +3840,7 @@ jobs:
 
               # Lazy-init clients only for needed platforms
               clients: Dict[str, Any] = {}
+              submitted_sites_counts: Dict[str, int] = defaultdict(int)
 
               def get_client(site: str) -> Any:
                   if site in clients:
@@ -3670,19 +3910,56 @@ jobs:
 
                   with tempfile.TemporaryDirectory() as tmpdir:
                       local_file = Path(tmpdir) / filename
+                      editable_file = local_file
+                      eps10_file = local_file
                       try:
                           r2_download(file_url, local_file)
-                          local_file = prepare_vector_package(local_file, item)
-                          title, desc, keywords = auto_generate_metadata_if_missing(local_file, qname, item_id, item)
+                          vec_pkg = prepare_vector_package(local_file, item)
+                          editable_file = vec_pkg["editable"]
+                          eps10_file = vec_pkg["eps10"]
+                          title, desc, keywords = auto_generate_metadata_if_missing(editable_file, qname, item_id, item)
                           title, desc, keywords = sanitize_trademarks(title, desc, keywords)
-                          local_file = apply_seo_filename(local_file, title)
+                          orig_was_same = (editable_file == eps10_file)
+                          editable_file = apply_seo_filename(editable_file, title)
+                          eps10_file = editable_file if orig_was_same else apply_seo_filename(eps10_file, title)
                       except Exception as exc:
                           fb_patch(f"{qname}/{item_id}", {"status": "failed", "error": f"R2 download failed: {exc}"})
                           send_telegram(f"❌ <b>R2 Download Failed</b>\nFile: {filename}\nError: {exc}")
                           continue
 
+                      _up_locked = set()
+                      _fmt_rules = {"shutterstock_VECTOR": False, "freepik_VIDEO": False, "freepik_MOTION": False}
+                      try:
+                          _ul = fb_get("dashboardSettings/lockedSites") or {}
+                          if isinstance(_ul, dict):
+                              _up_locked = {str(k).strip().lower() for k, v in _ul.items() if v is True or str(v).lower() == "true"}
+                      except Exception:
+                          pass
+                      try:
+                          _fr = fb_get("dashboardSettings/platformFormatRules")
+                          if isinstance(_fr, dict):
+                              for rk, rv in _fr.items():
+                                  _fmt_rules[str(rk)] = not (rv is False or str(rv).lower() == "false")
+                              if "freepik_VIDEO" in _fr and "freepik_MOTION" not in _fr:
+                                  _fmt_rules["freepik_MOTION"] = _fmt_rules["freepik_VIDEO"]
+                      except Exception:
+                          pass
+                      _item_ct = str(item.get("contentType") or "PHOTO").upper()
+                      def _is_fmt_paused(st_name: str) -> bool:
+                          sl = str(st_name).strip().lower()
+                          if _fmt_rules.get(f"{sl}_{_item_ct}") is False:
+                              return True
+                          if sl == "freepik" and _item_ct == "MOTION" and _fmt_rules.get("freepik_VIDEO") is False:
+                              return True
+                          return False
                       for site in targets:
-                          if site not in ("adobe", "shutterstock", "pond5", "freepik", "vecteezy"):
+                          if str(site).strip().lower() in _up_locked:
+                              print(f"  [LOCKED] Skipping upload to {site} (account locked by user)")
+                              continue
+                          if _is_fmt_paused(site):
+                              print(f"  [FORMAT-PAUSED] Skipping {site} for {_item_ct} (paused in Marketplace Format Toggles)")
+                              continue
+                          if site not in ("adobe", "shutterstock", "pond5", "freepik", "vecteezy", "istock"):
                               continue
                           if SITE_FILTER != "all" and site != SITE_FILTER:
                               continue
@@ -3690,14 +3967,45 @@ jobs:
                               print(f"  [SKIP] {site}: already submitted earlier (Smart Partial Retry)")
                               continue
                           try:
+                              # Smart Per-Marketplace Vector Routing:
+                              # - Adobe Stock: Editable .ai CC / EPS CC / .svg directly
+                              # - Freepik: Editable EPS CC directly (+ JPG); for .ai/.svg sends converted EPS (+ JPG)
+                              # - Shutterstock / Vecteezy / Pond5: Expanded & Outlined Universal EPS 10 (PS Level 2)
+                              if editable_file == eps10_file:
+                                  site_file = editable_file
+                              elif site == "adobe":
+                                  site_file = editable_file
+                                  print(f"  [ROUTE] Adobe Stock -> Original Editable ({site_file.name})")
+                              elif site == "freepik":
+                                  if editable_file.suffix.lower() == ".eps":
+                                      site_file = editable_file
+                                      print(f"  [ROUTE] Freepik -> Original Editable EPS CC ({site_file.name})")
+                                  else:
+                                      site_file = eps10_file
+                                      print(f"  [ROUTE] Freepik -> Converted EPS ({site_file.name}, Freepik requires .eps)")
+                              else:
+                                  site_file = eps10_file
+                                  print(f"  [ROUTE] {site.title()} -> Expanded Universal EPS 10 ({site_file.name})")
+
                               client = get_client(site)
                               if site == "adobe":
-                                  res = client.upload_and_submit(local_file, title, keywords, category=str(item.get("adobeCategory", "10432")), is_ai=is_ai)
+                                  res = client.upload_and_submit(site_file, title, keywords, category=str(item.get("adobeCategory", "10432")), is_ai=is_ai)
                               elif site == "shutterstock":
-                                  res = client.upload_and_submit(local_file, title, keywords, categories=item.get("shutterstockCategories", ["4"]))
+                                  res = client.upload_and_submit(site_file, title, keywords, categories=item.get("shutterstockCategories", ["4"]))
                               elif site == "pond5":
+                                  pond5_upload_file = site_file
+                                  if site_file.suffix.lower() == ".eps":
+                                      jpg_pair = site_file.with_suffix(".jpg")
+                                      if jpg_pair.exists():
+                                          import zipfile as _zf
+                                          pond5_zip = site_file.with_suffix(".zip")
+                                          with _zf.ZipFile(pond5_zip, "w", _zf.ZIP_DEFLATED) as zout:
+                                              zout.write(site_file, arcname=site_file.name)
+                                              zout.write(jpg_pair, arcname=jpg_pair.name)
+                                          pond5_upload_file = pond5_zip
+                                          print(f"  [VEC] Pond5 Vector ZIP ready: {pond5_zip.name} ({site_file.name} + {jpg_pair.name})")
                                   res = client.upload_and_submit(
-                                      local_file,
+                                      pond5_upload_file,
                                       title,
                                       desc,
                                       keywords,
@@ -3705,9 +4013,11 @@ jobs:
                                       seamless_looping="yes" if item.get("seamlessLoop") else "no",
                                   )
                               elif site == "freepik":
-                                  res = client.upload_and_submit(local_file, title, keywords, content_type=str(item.get("contentType", "VECTOR")))
+                                  res = client.upload_and_submit(site_file, title, keywords, content_type=str(item.get("contentType", "VECTOR")))
                               elif site == "vecteezy":
-                                  res = client.upload_and_submit(local_file, title, keywords)
+                                  res = client.upload_and_submit(site_file, title, keywords)
+                              elif site == "istock":
+                                  res = client.upload_and_submit(site_file, title, keywords, content_type=str(item.get("contentType", "VECTOR")))
                               site_results[site] = res
                               print(f"  [OK] {site}: {res}")
                           except Exception as exc:
@@ -3715,18 +4025,26 @@ jobs:
                               site_results[site] = {"status": "failed", "error": str(exc)}
                               print(f"  [ERR] {site}: {exc}")
 
-                      final_status = "submitted" if all_ok else "partial_failed"
+                      active_targets = [s for s in targets if s in ("adobe", "shutterstock", "pond5", "freepik", "vecteezy", "istock") and str(s).strip().lower() not in _up_locked and not _is_fmt_paused(s)]
+                      all_targets_done = bool(active_targets) and all(
+                          isinstance(site_results.get(s), dict) and site_results[s].get("status") == "submitted"
+                          for s in active_targets
+                      )
+                      final_status = "submitted" if (all_ok and all_targets_done) else ("partial_failed" if any(isinstance(v, dict) and v.get("status") == "submitted" for v in site_results.values()) else "failed")
                       fb_patch(f"{qname}/{item_id}", {
                           "status": final_status,
                           "siteResults": site_results,
-                          "retryCount": int(item.get("retryCount", 0) or 0) + (0 if all_ok else 1),
+                          "retryCount": int(item.get("retryCount", 0) or 0) + (0 if (all_ok and all_targets_done) else 1),
                           "completedAt": datetime.now(DHAKA_TZ).isoformat(),
                       })
 
-                      # Fail-safe R2 cleanup ONLY if all target sites succeeded
-                      if all_ok and item.get("r2Key"):
+                      # Fail-safe R2 cleanup ONLY if EVERY unlocked target site succeeded
+                      if all_ok and all_targets_done and item.get("r2Key"):
                           r2_delete(item["r2Key"])
 
+                      for _s_id, _s_res in site_results.items():
+                          if str(_s_res.get("status", "")).lower() == "submitted":
+                              submitted_sites_counts[_s_id.lower()] += 1
                       summary_lines = [f"• <b>{s.title()}</b>: {v.get('status')} ({v.get('id', v.get('error', ''))})" for s, v in site_results.items()]
                       icon = "✅" if all_ok else "⚠️"
                       caption = f"{icon} <b>Automation Hub Auto-Submit</b>\nFile: <code>{filename}</code>\n" + "\n".join(summary_lines)
@@ -3757,13 +4075,17 @@ jobs:
               )
               time.sleep(2)
               sent_vid = False
-              valid_vids = [v for v in RECORDED_VIDEO_PATHS if v.exists() and v.stat().st_size > 1000]
-              if valid_vids:
-                  # Send the full login + dashboard + upload recording (converted to H.264 MP4)
-                  best_vid = max(valid_vids, key=lambda x: x.stat().st_size)
-                  mp4_vid = convert_webm_to_mp4(best_vid)
-                  send_telegram_media(mp4_vid, final_msg)
+              in_review_mp4 = capture_in_review_proofs_and_video(submitted_sites_counts)
+              if in_review_mp4 and in_review_mp4.exists():
+                  send_telegram_media(in_review_mp4, final_msg)
                   sent_vid = True
+              if not sent_vid:
+                  valid_vids = [v for v in RECORDED_VIDEO_PATHS if v.exists() and v.stat().st_size > 1000]
+                  if valid_vids:
+                      best_vid = max(valid_vids, key=lambda x: x.stat().st_size)
+                      mp4_vid = convert_webm_to_mp4(best_vid)
+                      send_telegram_media(mp4_vid, final_msg)
+                      sent_vid = True
               if not sent_vid:
                   proof_vid = record_session_proof_video()
                   if proof_vid and proof_vid.exists():
@@ -3827,6 +4149,8 @@ jobs:
           VECTEEZY_PASSWORD: ${{ secrets.VECTEEZY_PASSWORD }}
           VECTEEZY_GMAIL_USER: ${{ secrets.VECTEEZY_GMAIL_USER }}
           VECTEEZY_GMAIL_PASS: ${{ secrets.VECTEEZY_GMAIL_PASS }}
+          ISTOCK_EMAIL: ${{ secrets.ISTOCK_EMAIL }}
+          ISTOCK_PASSWORD: ${{ secrets.ISTOCK_PASSWORD }}
           VECTEEZY_SFTP_USER: ${{ secrets.VECTEEZY_SFTP_USER }}
           VECTEEZY_SFTP_PASS: ${{ secrets.VECTEEZY_SFTP_PASS }}
           CREDS_JSON: ${{ github.event.inputs.creds_json || toJson(github.event.client_payload.creds_json) || '' }}
@@ -3901,14 +4225,14 @@ jobs:
           MAX_FILES_PER_RUN = int(os.getenv("MAX_FILES_PER_RUN", "5") or "5")
           ALL_SITES = ["adobe", "shutterstock", "pond5", "freepik"]  # Vecteezy paused until upload HAR is provided
           PLATFORM_SUPPORT = {
-              "PHOTO": {"adobe", "shutterstock", "pond5", "freepik", "vecteezy"},
-              "VECTOR": {"adobe", "shutterstock", "pond5", "freepik", "vecteezy"},
+              "PHOTO": {"adobe", "shutterstock", "pond5", "freepik", "vecteezy", "istock"},
+              "VECTOR": {"adobe", "shutterstock", "pond5", "freepik", "vecteezy", "istock"},
               "PSD": {"pond5", "freepik", "vecteezy"},
-              "VIDEO": {"adobe", "shutterstock", "pond5", "freepik", "vecteezy"},
-              "MOTION": {"adobe", "shutterstock", "pond5", "freepik", "vecteezy"},
+              "VIDEO": {"adobe", "shutterstock", "pond5", "freepik", "vecteezy", "istock"},
+              "MOTION": {"adobe", "shutterstock", "pond5", "freepik", "vecteezy", "istock"},
               "AUDIO": {"pond5"},
           }
-          AI_BLOCKED_PLATFORMS = {"shutterstock", "pond5"}
+          AI_BLOCKED_PLATFORMS = {"shutterstock", "pond5", "istock"}
 
 
           def filter_safe_targets(requested_targets: List[str], content_type: str, is_ai: bool) -> List[str]:
@@ -4307,6 +4631,91 @@ jobs:
               return datetime.now(DHAKA_TZ).strftime("%d %b %Y · %I:%M %p")
 
 
+          IN_REVIEW_URLS: Dict[str, Tuple[str, str]] = {
+              "adobe": ("Adobe Stock", "https://contributor.stock.adobe.com/en/uploads?tab=in_review"),
+              "shutterstock": ("Shutterstock", "https://submit.shutterstock.com/portfolio/not_yet_reviewed"),
+              "pond5": ("Pond5", "https://www.pond5.com/index.php?page=my_uploads&status=pending"),
+              "freepik": ("Freepik", "https://contributor.freepik.com/files/under-revision"),
+              "vecteezy": ("Vecteezy", "https://www.vecteezy.com/contributors/portfolio/pending"),
+              "istock": ("iStock", "https://esp.gettyimages.com/"),
+          }
+
+
+          def capture_in_review_proofs_and_video(submitted_counts: Dict[str, int]) -> Optional[Path]:
+              """Opens Playwright with saved cookies, visits IP check + every submitted site's In Review page, sends per-site confirmation screenshots to Telegram, and returns the full H.264 MP4 recording."""
+              active_sites = [(s, cnt) for s, cnt in submitted_counts.items() if cnt > 0 and s in IN_REVIEW_URLS]
+              if not active_sites:
+                  return None
+              vid_dir = Path("videos") / f"in_review_tour_{int(time.time())}"
+              vid_dir.mkdir(parents=True, exist_ok=True)
+              webm_path: Optional[Path] = None
+              try:
+                  with sync_playwright() as pw:
+                      browser, ctx = create_antidetect_context(pw, record_video_dir=str(vid_dir))
+                      page = ctx.new_page()
+                      try:
+                          page.goto("https://browserleaks.com/ip", wait_until="domcontentloaded", timeout=25000)
+                          page.wait_for_timeout(3000)
+                      except Exception:
+                          pass
+
+                      for site_id, cnt in active_sites:
+                          site_label, review_url = IN_REVIEW_URLS[site_id]
+                          try:
+                              saved = load_encrypted_session(site_id)
+                              if saved and saved.get("cookies"):
+                                  ctx.add_cookies(saved["cookies"])
+                          except Exception as ce:
+                              print(f"[IN-REVIEW] Cookie load note for {site_id}: {ce}")
+                          try:
+                              print(f"[IN-REVIEW] Capturing {site_label} In Review proof -> {review_url}")
+                              page.goto(review_url, wait_until="domcontentloaded", timeout=45000)
+                              try:
+                                  page.wait_for_load_state("networkidle", timeout=12000)
+                              except Exception:
+                                  pass
+                              page.wait_for_timeout(4500)
+                              try:
+                                  page.mouse.wheel(0, 220)
+                                  page.wait_for_timeout(1500)
+                                  page.mouse.wheel(0, -220)
+                                  page.wait_for_timeout(1000)
+                              except Exception:
+                                  pass
+                              shot = vid_dir / f"in_review_{site_id}_{int(time.time())}.png"
+                              page.screenshot(path=str(shot), full_page=False)
+                              cap = (
+                                  f"📸 <b>{site_label} · In Review Confirmation</b>\n"
+                                  f"✅ সাবমিটেড ফাইল: {cnt} টি\n"
+                                  f"🔗 <code>{html.escape(page.url[:120])}</code>\n"
+                                  f"🕒 {fmt_dhaka_now()}"
+                              )
+                              send_telegram_media(shot, cap)
+                          except Exception as se:
+                              print(f"[IN-REVIEW] Capture failed for {site_id}: {se}")
+                      try:
+                          vobj = page.video
+                          ctx.close()
+                          browser.close()
+                          if vobj:
+                              webm_path = Path(vobj.path())
+                      except Exception:
+                          try:
+                              ctx.close()
+                              browser.close()
+                          except Exception:
+                              pass
+              except Exception as exc:
+                  print(f"[IN-REVIEW] Tour recording error: {exc}")
+              if not webm_path or not webm_path.exists():
+                  cands = sorted(vid_dir.glob("*.webm"), key=lambda x: x.stat().st_size, reverse=True)
+                  if cands:
+                      webm_path = cands[0]
+              if webm_path and webm_path.exists() and webm_path.stat().st_size > 1000:
+                  return convert_webm_to_mp4(webm_path)
+              return None
+
+
           def record_session_proof_video() -> Optional[Path]:
               """Records a short BrowserLeaks IP & fingerprint verification clip via Playwright and converts to H.264 MP4."""
               import subprocess
@@ -4412,6 +4821,8 @@ jobs:
                   return mime or "audio/mpeg", "audio"
               if ext in (".eps", ".svg", ".ai"):
                   return mime or "application/postscript", "vector"
+              if ext == ".zip":
+                  return "application/zip", "vector"
               return mime or "image/jpeg", "photo"
 
 
@@ -5963,6 +6374,23 @@ jobs:
 
           # ==============================================================================
 
+
+
+          class IStockClient:
+              """iStock / Getty Images ESP contributor client (ready for HAR endpoint drop-in)."""
+              BASE = "https://esp.gettyimages.com"
+
+              def __init__(self, email: str, password: str):
+                  self.email = email
+                  self.password = password
+                  self.session = requests.Session()
+
+              def login(self) -> bool:
+                  raise RuntimeError("iStock ESP HAR endpoints pending — provide iStock HAR file to activate auto-login & upload")
+
+              def upload_and_submit(self, file_path: Path, title: str, keywords: List[str], content_type: str = "VECTOR") -> Dict[str, Any]:
+                  raise RuntimeError("iStock ESP HAR endpoints pending — provide iStock HAR file to activate upload")
+
           # ==============================================================================
           # AUTO VECTOR CONVERTER (Illustrator CC .ai / .svg / .eps -> EPS 10 + 3000px RGB JPG)
           # ==============================================================================
@@ -5985,17 +6413,18 @@ jobs:
                       return p
               return None
 
-          def prepare_vector_package(local_file: Path, item: Dict[str, Any]) -> Path:
+          def prepare_vector_package(local_file: Path, item: Dict[str, Any]) -> Dict[str, Path]:
               """
               If local_file is .ai / .svg / .eps and autoConvertVector is enabled (default True):
                 1. Downloads paired previewUrl (if uploaded via Smart Archive Import).
                 2. Converts Illustrator CC (.ai) or .svg -> Universal EPS 10 (<stem>.eps) accepted by Adobe, Shutterstock, Freepik, Pond5 & Vecteezy.
-                3. Generates a crisp 3000px RGB JPG preview (<stem>.jpg, 300 DPI, Q95) for sites requiring JPG pairs (Freepik, Pond5).
+                   Already-valid .eps files are preserved intact (never degraded by Inkscape re-import).
+                3. Generates a crisp 3000px RGB JPG preview (<stem>.jpg, 300 DPI, Q95, >= 4.2 MP) for sites requiring JPG pairs (Freepik, Pond5).
               """
               import shutil, subprocess
               ext = local_file.suffix.lower()
               if ext not in (".ai", ".svg", ".eps"):
-                  return local_file
+                  return {"editable": local_file, "eps10": local_file}
 
               # Download user-provided previewUrl if present
               prev_url = str(item.get("previewUrl") or "").strip()
@@ -6008,129 +6437,255 @@ jobs:
                       print(f"  [WARN] Could not download paired previewUrl: {exc}")
 
               if item.get("autoConvertVector") is False:
-                  return local_file
+                  return {"editable": local_file, "eps10": local_file}
 
               inkscape_bin = _find_inkscape()
               gs_bin = _find_gs()
-              out_eps = local_file.with_suffix(".eps")
+              orig_file = local_file
+              eps10_file = local_file
+              eps10_dir = local_file.parent / "eps10_out"
 
-              # Step 1: Pure-Vector Expand + Outline (Text-to-Path & Stroke-to-Path, ZERO Rasterization) -> Universal EPS 10
-              if ext in (".ai", ".svg", ".eps"):
+              # Helper: detect whether an .eps file is newer than EPS 10 (e.g. Illustrator CS/CC v11-29 or PostScript Level 3)
+              def _needs_eps10_downgrade(eps_path: Path) -> Tuple[bool, str]:
+                  try:
+                      with open(eps_path, "rb") as fh:
+                          head = fh.read(65536).decode("latin-1", errors="ignore")
+                      m_ai = re.search(r"Adobe Illustrator(?:\(R\))?\s+(\d+)(?:\.(\d+))?", head, re.I)
+                      if m_ai:
+                          ver_maj = int(m_ai.group(1))
+                          ver_min = m_ai.group(2) or "0"
+                          if ver_maj > 10:
+                              return True, f"Illustrator {ver_maj}.{ver_min} (CC/CS)"
+                          return False, f"Illustrator {ver_maj}.{ver_min} (EPS 10 compatible)"
+                      m_ll = re.search(r"%%LanguageLevel:\s*(\d+)", head, re.I)
+                      if m_ll and int(m_ll.group(1)) >= 3:
+                          return True, f"PostScript Level {m_ll.group(1)}"
+                      if re.search(r"%AI(?:1[1-9]|2[0-9]|3[0-9])_", head):
+                          return True, "Illustrator CC header"
+                      return False, "EPS 10 / Level 2 compatible"
+                  except Exception:
+                      return False, "unknown EPS header"
+
+              # Step 1: Convert .ai / .svg / EPS CC -> Universal EPS 10 (keep already-valid EPS 10 intact!)
+              if ext in (".ai", ".svg"):
                   converted = False
-                  target_eps = out_eps if ext in (".ai", ".svg") else local_file.with_name(local_file.stem + "_outlined.eps")
+                  eps10_dir.mkdir(parents=True, exist_ok=True)
+                  target_eps = eps10_dir / f"{local_file.stem}.eps"
                   if inkscape_bin:
-                      # 1a. Full pure-vector Expand + Outline via Inkscape CLI actions (--export-ignore-filters prevents rasterization!)
+                      # 1a. Pure-vector Expand + Outline via Inkscape CLI (pass --export-filename outside --actions so Windows C:\ colons never break parsing!)
                       try:
-                          actions_str = (
-                              f"select-all:all;object-to-path;object-stroke-to-path;"
-                              f"export-type:eps;export-ps-level:2;export-text-to-path;export-ignore-filters;"
-                              f"export-filename:{target_eps};export-do"
+                          actions_str = "select-all:all;object-to-path;object-stroke-to-path;export-do"
+                          res = subprocess.run(
+                              [
+                                  inkscape_bin, str(local_file),
+                                  "--export-type=eps", "--export-ps-level=2",
+                                  "--export-text-to-path", "--export-ignore-filters",
+                                  f"--export-filename={target_eps}",
+                                  f"--actions={actions_str}",
+                              ],
+                              capture_output=True, text=True, timeout=120,
                           )
-                          subprocess.run(
-                              [inkscape_bin, str(local_file), f"--actions={actions_str}"],
-                              check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120,
-                          )
-                          if target_eps.exists() and target_eps.stat().st_size > 1000:
+                          if res.returncode == 0 and target_eps.exists() and target_eps.stat().st_size > 1000:
                               converted = True
                               print(f"  [VEC] Pure-Vector Expand+Outline -> Universal EPS 10 ({target_eps.name}, {target_eps.stat().st_size} bytes, zero-raster)")
+                          else:
+                              err_tail = (res.stderr or "").strip()[-200:]
+                              print(f"  [WARN] Inkscape full expand actions fallback (rc={res.returncode}): {err_tail}")
                       except Exception as exc:
                           print(f"  [WARN] Inkscape full expand actions fallback: {exc}")
 
-                      # 1b. Fallback: Text-to-Path + Ignore Filters (still 100% pure vector, zero rasterization)
+                      # 1b. Fallback: Text-to-Path + Ignore Filters (100% pure vector, zero rasterization)
                       if not converted:
                           try:
-                              subprocess.run(
+                              res = subprocess.run(
                                   [
                                       inkscape_bin, str(local_file),
                                       "--export-type=eps", "--export-ps-level=2",
                                       "--export-text-to-path", "--export-ignore-filters",
                                       f"--export-filename={target_eps}",
                                   ],
-                                  check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120,
+                                  capture_output=True, text=True, timeout=120,
                               )
-                              if target_eps.exists() and target_eps.stat().st_size > 1000:
+                              if res.returncode == 0 and target_eps.exists() and target_eps.stat().st_size > 1000:
                                   converted = True
                                   print(f"  [VEC] Text-to-Path pure-vector EPS 10 ({target_eps.name}, zero-raster)")
+                              else:
+                                  err_tail = (res.stderr or "").strip()[-200:]
+                                  print(f"  [WARN] Inkscape EPS export failed (rc={res.returncode}): {err_tail}")
                           except Exception as exc:
                               print(f"  [WARN] Inkscape EPS export failed: {exc}")
 
                   if not converted and gs_bin and ext == ".ai":
                       try:
-                          subprocess.run(
-                              [gs_bin, "-dBATCH", "-dNOPAUSE", "-dNOCACHE", "-dNoOutputFonts", "-sDEVICE=eps2write", f"-sOutputFile={target_eps}", str(local_file)],
-                              check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120,
+                          res = subprocess.run(
+                              [gs_bin, "-dBATCH", "-dNOPAUSE", "-dNOCACHE", "-dLanguageLevel=2", "-dNoOutputFonts", "-sDEVICE=eps2write", f"-sOutputFile={target_eps}", str(local_file)],
+                              capture_output=True, text=True, timeout=120,
                           )
-                          if target_eps.exists() and target_eps.stat().st_size > 1000:
+                          if res.returncode == 0 and target_eps.exists() and target_eps.stat().st_size > 1000:
                               converted = True
-                              print(f"  [VEC] Ghostscript outlined EPS ({target_eps.name}, NoOutputFonts)")
+                              print(f"  [VEC] Ghostscript outlined EPS 10 ({target_eps.name}, NoOutputFonts)")
+                          else:
+                              err_tail = (res.stderr or "").strip()[-200:]
+                              print(f"  [WARN] Ghostscript EPS conversion failed (rc={res.returncode}): {err_tail}")
                       except Exception as exc:
                           print(f"  [WARN] Ghostscript EPS conversion failed: {exc}")
 
                   if converted:
-                      if target_eps != out_eps:
-                          shutil.move(str(target_eps), str(out_eps))
-                      local_file = out_eps
+                      eps10_file = target_eps
+              elif ext == ".eps":
+                  need_conv, eps_reason = _needs_eps10_downgrade(local_file)
+                  if need_conv:
+                      print(f"  [VEC] Detected {eps_reason} in {local_file.name} -> converting to Universal EPS 10 (PS Level 2)...")
+                      converted = False
+                      eps10_dir.mkdir(parents=True, exist_ok=True)
+                      target_eps = eps10_dir / f"{local_file.stem}.eps"
+                      # Prefer Ghostscript eps2write first for EPS CC (native PostScript Level 3 -> Level 2 + outlined fonts + exact EPSCrop)
+                      if gs_bin:
+                          try:
+                              res = subprocess.run(
+                                  [
+                                      gs_bin, "-dSAFER", "-dBATCH", "-dNOPAUSE", "-dNOCACHE",
+                                      "-dEPSCrop", "-dLanguageLevel=2", "-dNoOutputFonts",
+                                      "-sDEVICE=eps2write", f"-sOutputFile={target_eps}", str(local_file),
+                                  ],
+                                  capture_output=True, text=True, timeout=120,
+                              )
+                              if res.returncode == 0 and target_eps.exists() and target_eps.stat().st_size > 1000:
+                                  converted = True
+                                  print(f"  [VEC] EPS CC -> Universal EPS 10 via Ghostscript ({target_eps.stat().st_size} bytes, Level 2, outlined)")
+                              else:
+                                  err_tail = (res.stderr or "").strip()[-200:]
+                                  print(f"  [WARN] Ghostscript EPS CC downgrade failed (rc={res.returncode}): {err_tail}")
+                          except Exception as exc:
+                              print(f"  [WARN] Ghostscript EPS CC downgrade failed: {exc}")
+
+                      # Fallback: Inkscape EPS Level 2 export
+                      if not converted and inkscape_bin:
+                          try:
+                              res = subprocess.run(
+                                  [
+                                      inkscape_bin, str(local_file),
+                                      "--export-type=eps", "--export-ps-level=2",
+                                      "--export-text-to-path", "--export-ignore-filters",
+                                      f"--export-filename={target_eps}",
+                                  ],
+                                  capture_output=True, text=True, timeout=120,
+                              )
+                              if res.returncode == 0 and target_eps.exists() and target_eps.stat().st_size > 1000:
+                                  converted = True
+                                  print(f"  [VEC] EPS CC -> Universal EPS 10 via Inkscape ({target_eps.stat().st_size} bytes, zero-raster)")
+                              else:
+                                  err_tail = (res.stderr or "").strip()[-200:]
+                                  print(f"  [WARN] Inkscape EPS CC downgrade failed (rc={res.returncode}): {err_tail}")
+                          except Exception as exc:
+                              print(f"  [WARN] Inkscape EPS CC downgrade failed: {exc}")
+
+                      if converted:
+                          eps10_file = target_eps
+                          print(f"  [VEC] Dual-file ready: Editable CC ({orig_file.name}) + Expanded EPS 10 (eps10_out/{eps10_file.name})")
+                      else:
+                          target_eps.unlink(missing_ok=True)
+                  else:
+                      print(f"  [VEC] Existing EPS already {eps_reason} ({local_file.name}, preserved intact)")
 
               # Step 2: Generate High-Res 3000px RGB JPG Preview (for Freepik, Pond5, etc.)
+              # For .eps, prefer Ghostscript native PostScript renderer first (faster & preserves Illustrator artboard/effects), fallback to Inkscape.
+              # For .ai/.svg, prefer Inkscape first, fallback to Ghostscript.
               if not jpg_path.exists():
-                  if inkscape_bin:
+                  def _render_jpg_gs(src: Path) -> bool:
+                      if not gs_bin or src.suffix.lower() not in (".eps", ".ai"):
+                          return False
                       try:
-                          tmp_png = local_file.with_suffix(".preview_tmp.png")
-                          subprocess.run(
-                              [inkscape_bin, str(local_file), "--export-type=png", "--export-width=3000", "--export-background=#ffffff", "--export-background-opacity=1.0", f"--export-filename={tmp_png}"],
-                              check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120,
+                          res = subprocess.run(
+                              [gs_bin, "-dSAFER", "-dBATCH", "-dNOPAUSE", "-dEPSCrop", "-sDEVICE=jpeg", "-r300", "-dJPEGQ=95", f"-sOutputFile={jpg_path}", str(src)],
+                              capture_output=True, text=True, timeout=120,
                           )
-                          if tmp_png.exists() and tmp_png.stat().st_size > 1000:
+                          if res.returncode == 0 and jpg_path.exists() and jpg_path.stat().st_size > 1000:
+                              print(f"  [VEC] Generated 300 DPI JPG preview via Ghostscript: {jpg_path.name}")
+                              return True
+                          err_tail = (res.stderr or "").strip()[-200:]
+                          print(f"  [WARN] Ghostscript JPG preview failed (rc={res.returncode}): {err_tail}")
+                      except Exception as exc:
+                          print(f"  [WARN] Ghostscript JPG preview failed: {exc}")
+                      return False
+
+                  def _render_jpg_inkscape(src: Path) -> bool:
+                      if not inkscape_bin:
+                          return False
+                      tmp_png = src.with_suffix(".preview_tmp.png")
+                      try:
+                          res = subprocess.run(
+                              [inkscape_bin, str(src), "--export-type=png", "--export-width=3000", "--export-background=#ffffff", "--export-background-opacity=1.0", f"--export-filename={tmp_png}"],
+                              capture_output=True, text=True, timeout=120,
+                          )
+                          if res.returncode == 0 and tmp_png.exists() and tmp_png.stat().st_size > 1000:
                               from PIL import Image
                               with Image.open(tmp_png) as im:
                                   im.convert("RGB").save(jpg_path, format="JPEG", quality=95, subsampling=0, dpi=(300, 300))
-                              tmp_png.unlink(missing_ok=True)
-                              print(f"  [VEC] Generated 3000px RGB JPG preview: {jpg_path.name} ({jpg_path.stat().st_size} bytes)")
+                              print(f"  [VEC] Generated 3000px RGB JPG preview via Inkscape: {jpg_path.name} ({jpg_path.stat().st_size} bytes)")
+                              return True
+                          err_tail = (res.stderr or "").strip()[-200:]
+                          print(f"  [WARN] Inkscape JPG preview failed (rc={res.returncode}): {err_tail}")
                       except Exception as exc:
                           print(f"  [WARN] Inkscape JPG preview failed: {exc}")
-                  if not jpg_path.exists() and gs_bin:
-                      try:
-                          subprocess.run(
-                              [gs_bin, "-dSAFER", "-dBATCH", "-dNOPAUSE", "-dEPSCrop", "-sDEVICE=jpeg", "-r300", "-dJPEGQ=95", f"-sOutputFile={jpg_path}", str(local_file)],
-                              check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120,
-                          )
-                          if jpg_path.exists() and jpg_path.stat().st_size > 1000:
-                              print(f"  [VEC] Generated 300 DPI JPG preview via Ghostscript: {jpg_path.name}")
-                      except Exception as exc:
-                          print(f"  [WARN] Ghostscript JPG preview failed: {exc}")
+                      finally:
+                          tmp_png.unlink(missing_ok=True)
+                      return False
 
-              # Step 3: Universal Microstock Compliance Check (Shutterstock / Vecteezy / Adobe >= 4 MP, < 45 MB)
+                  if local_file.suffix.lower() == ".eps":
+                      if not _render_jpg_gs(local_file):
+                          _render_jpg_inkscape(local_file)
+                  else:
+                      if not _render_jpg_inkscape(local_file):
+                          _render_jpg_gs(local_file)
+
+              # Step 3: Universal Microstock Compliance Check (Shutterstock / Vecteezy / Adobe >= 4 MP, RGB, < 45 MB)
               try:
                   # 3a. Verify EPS file size (< 45 MB universal safe limit for Adobe 45MB, Vecteezy 50MB, Freepik 80MB, Shutterstock 100MB)
-                  eps_mb = local_file.stat().st_size / (1024 * 1024)
+                  eps_mb = eps10_file.stat().st_size / (1024 * 1024)
                   if eps_mb > 45.0:
                       print(f"  [WARN] Vector EPS is {eps_mb:.1f} MB (exceeds Adobe 45 MB / Vecteezy 50 MB safe limit)")
                   else:
                       print(f"  [VEC] Universal EPS size OK: {eps_mb:.2f} MB (safe for Adobe/Shutterstock/Vecteezy/Freepik)")
 
-                  # 3b. Verify JPG preview is >= 4.2 MP (min 2050x2050px) and < 40 MB RGB for Shutterstock/Vecteezy/Freepik
+                  # 3b. Verify JPG preview is RGB, >= 4.2 MP (min 2050x2050px), and < 40 MB for Shutterstock/Vecteezy/Freepik
                   if jpg_path.exists():
                       from PIL import Image
                       with Image.open(jpg_path) as im:
                           w, h = im.size
                           mp = (w * h) / 1_000_000.0
+                          needs_resave = False
+                          if im.mode != "RGB":
+                              orig_mode = im.mode
+                              im = im.convert("RGB")
+                              needs_resave = True
+                              print(f"  [VEC] Converted JPG preview to RGB (was {orig_mode})")
                           if mp < 4.2:
                               import math
                               scale = math.sqrt(4.5 / max(mp, 0.01))
                               nw, nh = int(round(w * scale)), int(round(h * scale))
                               im = im.convert("RGB").resize((nw, nh), Image.LANCZOS)
-                              im.save(jpg_path, format="JPEG", quality=95, subsampling=0, dpi=(300, 300))
+                              needs_resave = True
                               print(f"  [VEC] Upscaled JPG preview {w}x{h} ({mp:.2f} MP) -> {nw}x{nh} ({(nw*nh)/1e6:.2f} MP) to pass 4MP min")
+                          if needs_resave:
+                              im.save(jpg_path, format="JPEG", quality=95, subsampling=0, dpi=(300, 300))
                           # Compress slightly only if > 40 MB
                           jpg_mb = jpg_path.stat().st_size / (1024 * 1024)
                           if jpg_mb > 40.0:
                               im.convert("RGB").save(jpg_path, format="JPEG", quality=88, optimize=True, dpi=(300, 300))
                               jpg_mb = jpg_path.stat().st_size / (1024 * 1024)
-                          print(f"  [VEC] Universal JPG preview OK: {im.size[0]}x{im.size[1]} ({(im.size[0]*im.size[1])/1e6:.2f} MP, {jpg_mb:.2f} MB)")
+                          print(f"  [VEC] Universal JPG preview OK: {im.size[0]}x{im.size[1]} RGB ({(im.size[0]*im.size[1])/1e6:.2f} MP, {jpg_mb:.2f} MB)")
               except Exception as chk_exc:
                   print(f"  [WARN] Vector compliance check skipped: {chk_exc}")
 
-              return local_file
+              # Mirror paired JPG preview next to eps10_file so sites using eps10_file also find <stem>.jpg
+              if eps10_file != orig_file and jpg_path.exists():
+                  try:
+                      shutil.copy2(str(jpg_path), str(eps10_file.with_suffix(".jpg")))
+                  except Exception as cp_exc:
+                      print(f"  [WARN] Could not copy JPG preview to eps10 dir: {cp_exc}")
+
+              return {"editable": orig_file, "eps10": eps10_file}
 
 
 
@@ -6349,7 +6904,7 @@ jobs:
                       if not isinstance(item, dict):
                           continue
                       st_low = str(item.get("status", "")).lower()
-                      is_retryable_partial = (st_low == "partial_failed" and int(item.get("retryCount", 0) or 0) < 3)
+                      is_retryable_partial = (st_low in ("partial_failed", "failed") and int(item.get("retryCount", 0) or 0) < 3)
                       if st_low != target_status and not is_retryable_partial:
                           continue
                       if CONTENT_FILTER and CONTENT_FILTER not in str(item.get("contentType", "")).lower():
@@ -6380,13 +6935,22 @@ jobs:
                       send_telegram(idle_msg)
                   return
 
-              # Prioritize pinned items first, then Auto Mix Mode (round-robin across Vector/Photo/Video/Template/Audio)
+              # Respect scheduledDate (Asia/Dhaka YYYY-MM-DD): hold future-pinned items until their date, prioritize due/today pinned items first
+              _today_bd = datetime.now(timezone(timedelta(hours=6))).strftime("%Y-%m-%d")
+              _due_items = []
+              for _tup in items_to_process:
+                  _sd = str(_tup[2].get("scheduledDate") or _tup[2].get("pinnedDate") or "").strip()[:10]
+                  if len(_sd) == 10 and _sd[4] == "-" and _sd[7] == "-" and _sd > _today_bd:
+                      continue
+                  _due_items.append(_tup)
+              items_to_process = _due_items
               pinned_items = sorted(
-                  [t for t in items_to_process if t[2].get("pinned")],
-                  key=lambda tup: int(tup[2].get("pinnedAt") or tup[2].get("createdAt") or 0),
+                  [t for t in items_to_process if t[2].get("pinned") or (str(t[2].get("scheduledDate") or "").strip()[:10] <= _today_bd and bool(str(t[2].get("scheduledDate") or "").strip()))],
+                  key=lambda tup: (str(tup[2].get("scheduledDate") or "9999-12-31")[:10], int(tup[2].get("pinnedAt") or tup[2].get("createdAt") or 0)),
               )
+              _pinned_ids = {id(t) for t in pinned_items}
               regular_items = sorted(
-                  [t for t in items_to_process if not t[2].get("pinned")],
+                  [t for t in items_to_process if id(t) not in _pinned_ids],
                   key=lambda tup: int(tup[2].get("createdAt") or 0),
               )
               buckets: Dict[str, List[Tuple[str, str, Dict[str, Any]]]] = defaultdict(list)
@@ -6418,6 +6982,7 @@ jobs:
 
               # Lazy-init clients only for needed platforms
               clients: Dict[str, Any] = {}
+              submitted_sites_counts: Dict[str, int] = defaultdict(int)
 
               def get_client(site: str) -> Any:
                   if site in clients:
@@ -6487,19 +7052,56 @@ jobs:
 
                   with tempfile.TemporaryDirectory() as tmpdir:
                       local_file = Path(tmpdir) / filename
+                      editable_file = local_file
+                      eps10_file = local_file
                       try:
                           r2_download(file_url, local_file)
-                          local_file = prepare_vector_package(local_file, item)
-                          title, desc, keywords = auto_generate_metadata_if_missing(local_file, qname, item_id, item)
+                          vec_pkg = prepare_vector_package(local_file, item)
+                          editable_file = vec_pkg["editable"]
+                          eps10_file = vec_pkg["eps10"]
+                          title, desc, keywords = auto_generate_metadata_if_missing(editable_file, qname, item_id, item)
                           title, desc, keywords = sanitize_trademarks(title, desc, keywords)
-                          local_file = apply_seo_filename(local_file, title)
+                          orig_was_same = (editable_file == eps10_file)
+                          editable_file = apply_seo_filename(editable_file, title)
+                          eps10_file = editable_file if orig_was_same else apply_seo_filename(eps10_file, title)
                       except Exception as exc:
                           fb_patch(f"{qname}/{item_id}", {"status": "failed", "error": f"R2 download failed: {exc}"})
                           send_telegram(f"❌ <b>R2 Download Failed</b>\nFile: {filename}\nError: {exc}")
                           continue
 
+                      _up_locked = set()
+                      _fmt_rules = {"shutterstock_VECTOR": False, "freepik_VIDEO": False, "freepik_MOTION": False}
+                      try:
+                          _ul = fb_get("dashboardSettings/lockedSites") or {}
+                          if isinstance(_ul, dict):
+                              _up_locked = {str(k).strip().lower() for k, v in _ul.items() if v is True or str(v).lower() == "true"}
+                      except Exception:
+                          pass
+                      try:
+                          _fr = fb_get("dashboardSettings/platformFormatRules")
+                          if isinstance(_fr, dict):
+                              for rk, rv in _fr.items():
+                                  _fmt_rules[str(rk)] = not (rv is False or str(rv).lower() == "false")
+                              if "freepik_VIDEO" in _fr and "freepik_MOTION" not in _fr:
+                                  _fmt_rules["freepik_MOTION"] = _fmt_rules["freepik_VIDEO"]
+                      except Exception:
+                          pass
+                      _item_ct = str(item.get("contentType") or "PHOTO").upper()
+                      def _is_fmt_paused(st_name: str) -> bool:
+                          sl = str(st_name).strip().lower()
+                          if _fmt_rules.get(f"{sl}_{_item_ct}") is False:
+                              return True
+                          if sl == "freepik" and _item_ct == "MOTION" and _fmt_rules.get("freepik_VIDEO") is False:
+                              return True
+                          return False
                       for site in targets:
-                          if site not in ("adobe", "shutterstock", "pond5", "freepik", "vecteezy"):
+                          if str(site).strip().lower() in _up_locked:
+                              print(f"  [LOCKED] Skipping upload to {site} (account locked by user)")
+                              continue
+                          if _is_fmt_paused(site):
+                              print(f"  [FORMAT-PAUSED] Skipping {site} for {_item_ct} (paused in Marketplace Format Toggles)")
+                              continue
+                          if site not in ("adobe", "shutterstock", "pond5", "freepik", "vecteezy", "istock"):
                               continue
                           if SITE_FILTER != "all" and site != SITE_FILTER:
                               continue
@@ -6507,14 +7109,45 @@ jobs:
                               print(f"  [SKIP] {site}: already submitted earlier (Smart Partial Retry)")
                               continue
                           try:
+                              # Smart Per-Marketplace Vector Routing:
+                              # - Adobe Stock: Editable .ai CC / EPS CC / .svg directly
+                              # - Freepik: Editable EPS CC directly (+ JPG); for .ai/.svg sends converted EPS (+ JPG)
+                              # - Shutterstock / Vecteezy / Pond5: Expanded & Outlined Universal EPS 10 (PS Level 2)
+                              if editable_file == eps10_file:
+                                  site_file = editable_file
+                              elif site == "adobe":
+                                  site_file = editable_file
+                                  print(f"  [ROUTE] Adobe Stock -> Original Editable ({site_file.name})")
+                              elif site == "freepik":
+                                  if editable_file.suffix.lower() == ".eps":
+                                      site_file = editable_file
+                                      print(f"  [ROUTE] Freepik -> Original Editable EPS CC ({site_file.name})")
+                                  else:
+                                      site_file = eps10_file
+                                      print(f"  [ROUTE] Freepik -> Converted EPS ({site_file.name}, Freepik requires .eps)")
+                              else:
+                                  site_file = eps10_file
+                                  print(f"  [ROUTE] {site.title()} -> Expanded Universal EPS 10 ({site_file.name})")
+
                               client = get_client(site)
                               if site == "adobe":
-                                  res = client.upload_and_submit(local_file, title, keywords, category=str(item.get("adobeCategory", "10432")), is_ai=is_ai)
+                                  res = client.upload_and_submit(site_file, title, keywords, category=str(item.get("adobeCategory", "10432")), is_ai=is_ai)
                               elif site == "shutterstock":
-                                  res = client.upload_and_submit(local_file, title, keywords, categories=item.get("shutterstockCategories", ["4"]))
+                                  res = client.upload_and_submit(site_file, title, keywords, categories=item.get("shutterstockCategories", ["4"]))
                               elif site == "pond5":
+                                  pond5_upload_file = site_file
+                                  if site_file.suffix.lower() == ".eps":
+                                      jpg_pair = site_file.with_suffix(".jpg")
+                                      if jpg_pair.exists():
+                                          import zipfile as _zf
+                                          pond5_zip = site_file.with_suffix(".zip")
+                                          with _zf.ZipFile(pond5_zip, "w", _zf.ZIP_DEFLATED) as zout:
+                                              zout.write(site_file, arcname=site_file.name)
+                                              zout.write(jpg_pair, arcname=jpg_pair.name)
+                                          pond5_upload_file = pond5_zip
+                                          print(f"  [VEC] Pond5 Vector ZIP ready: {pond5_zip.name} ({site_file.name} + {jpg_pair.name})")
                                   res = client.upload_and_submit(
-                                      local_file,
+                                      pond5_upload_file,
                                       title,
                                       desc,
                                       keywords,
@@ -6522,9 +7155,11 @@ jobs:
                                       seamless_looping="yes" if item.get("seamlessLoop") else "no",
                                   )
                               elif site == "freepik":
-                                  res = client.upload_and_submit(local_file, title, keywords, content_type=str(item.get("contentType", "VECTOR")))
+                                  res = client.upload_and_submit(site_file, title, keywords, content_type=str(item.get("contentType", "VECTOR")))
                               elif site == "vecteezy":
-                                  res = client.upload_and_submit(local_file, title, keywords)
+                                  res = client.upload_and_submit(site_file, title, keywords)
+                              elif site == "istock":
+                                  res = client.upload_and_submit(site_file, title, keywords, content_type=str(item.get("contentType", "VECTOR")))
                               site_results[site] = res
                               print(f"  [OK] {site}: {res}")
                           except Exception as exc:
@@ -6532,18 +7167,26 @@ jobs:
                               site_results[site] = {"status": "failed", "error": str(exc)}
                               print(f"  [ERR] {site}: {exc}")
 
-                      final_status = "submitted" if all_ok else "partial_failed"
+                      active_targets = [s for s in targets if s in ("adobe", "shutterstock", "pond5", "freepik", "vecteezy", "istock") and str(s).strip().lower() not in _up_locked and not _is_fmt_paused(s)]
+                      all_targets_done = bool(active_targets) and all(
+                          isinstance(site_results.get(s), dict) and site_results[s].get("status") == "submitted"
+                          for s in active_targets
+                      )
+                      final_status = "submitted" if (all_ok and all_targets_done) else ("partial_failed" if any(isinstance(v, dict) and v.get("status") == "submitted" for v in site_results.values()) else "failed")
                       fb_patch(f"{qname}/{item_id}", {
                           "status": final_status,
                           "siteResults": site_results,
-                          "retryCount": int(item.get("retryCount", 0) or 0) + (0 if all_ok else 1),
+                          "retryCount": int(item.get("retryCount", 0) or 0) + (0 if (all_ok and all_targets_done) else 1),
                           "completedAt": datetime.now(DHAKA_TZ).isoformat(),
                       })
 
-                      # Fail-safe R2 cleanup ONLY if all target sites succeeded
-                      if all_ok and item.get("r2Key"):
+                      # Fail-safe R2 cleanup ONLY if EVERY unlocked target site succeeded
+                      if all_ok and all_targets_done and item.get("r2Key"):
                           r2_delete(item["r2Key"])
 
+                      for _s_id, _s_res in site_results.items():
+                          if str(_s_res.get("status", "")).lower() == "submitted":
+                              submitted_sites_counts[_s_id.lower()] += 1
                       summary_lines = [f"• <b>{s.title()}</b>: {v.get('status')} ({v.get('id', v.get('error', ''))})" for s, v in site_results.items()]
                       icon = "✅" if all_ok else "⚠️"
                       caption = f"{icon} <b>Automation Hub Auto-Submit</b>\nFile: <code>{filename}</code>\n" + "\n".join(summary_lines)
@@ -6574,13 +7217,17 @@ jobs:
               )
               time.sleep(2)
               sent_vid = False
-              valid_vids = [v for v in RECORDED_VIDEO_PATHS if v.exists() and v.stat().st_size > 1000]
-              if valid_vids:
-                  # Send the full login + dashboard + upload recording (converted to H.264 MP4)
-                  best_vid = max(valid_vids, key=lambda x: x.stat().st_size)
-                  mp4_vid = convert_webm_to_mp4(best_vid)
-                  send_telegram_media(mp4_vid, final_msg)
+              in_review_mp4 = capture_in_review_proofs_and_video(submitted_sites_counts)
+              if in_review_mp4 and in_review_mp4.exists():
+                  send_telegram_media(in_review_mp4, final_msg)
                   sent_vid = True
+              if not sent_vid:
+                  valid_vids = [v for v in RECORDED_VIDEO_PATHS if v.exists() and v.stat().st_size > 1000]
+                  if valid_vids:
+                      best_vid = max(valid_vids, key=lambda x: x.stat().st_size)
+                      mp4_vid = convert_webm_to_mp4(best_vid)
+                      send_telegram_media(mp4_vid, final_msg)
+                      sent_vid = True
               if not sent_vid:
                   proof_vid = record_session_proof_video()
                   if proof_vid and proof_vid.exists():
@@ -6588,21 +7235,6 @@ jobs:
                   else:
                       send_telegram(final_msg)
 
-
-          if __name__ == "__main__":
-              try:
-                  main()
-              except Exception as fatal_exc:
-                  print(f"[FATAL] {fatal_exc}")
-                  send_telegram(
-                      f"🚨 <b>সিস্টেম ক্র্যাশ রিপোর্ট</b>\n"
-                      f"━━━━━━━━━━━━━━━━\n"
-                      f"👋 {get_dhaka_greeting()}।\n"
-                      f"📁 প্রজেক্ট: Automation Hub\n"
-                      f"🧩 ত্রুটি: <code>{html.escape(str(fatal_exc)[:260])}</code>\n"
-                      f"🕒 সময়: {fmt_dhaka_now()}"
-                  )
-                  raise
 
           # ==============================================================================
           # LIVE EARNINGS & REJECTION SYNC
@@ -6861,8 +7493,9 @@ jobs:
               ss_by_ct: Dict[str, Dict[str, Any]] = {}
               try:
                   rec = client.session.get(f"{client.BASE}/earnings/recent", timeout=20).json()
-                  if isinstance(rec, list):
-                      for row in rec[:80]:
+                  rec_rows = rec if isinstance(rec, list) else (rec.get("data") or rec.get("earnings") or rec.get("items") or rec.get("recent") or [])
+                  if isinstance(rec_rows, list):
+                      for row in rec_rows[:80]:
                           geo = row.get("geoip") or {}
                           mt_raw = str(row.get("mediaType") or row.get("media_type") or "photo").upper()
                           if "VECTOR" in mt_raw:
@@ -6911,7 +7544,8 @@ jobs:
               payouts = []
               try:
                   ph = client.session.get(f"{client.BASE}/payouts/history", params={"per_page": 20, "page": 1}, timeout=20).json()
-                  for p in ph.get("data", []):
+                  ph_rows = ph if isinstance(ph, list) else (ph.get("data") or ph.get("payouts") or ph.get("history") or ph.get("items") or [])
+                  for p in ph_rows:
                       payouts.append({
                           "platform": "Shutterstock",
                           "date": str(p.get("date") or p.get("created_at") or "")[:10],
@@ -7104,7 +7738,7 @@ jobs:
               by_ct: Dict[str, Dict[str, Any]] = {}
               for fp_tf, ct_key in [("vector", "VECTOR"), ("photo", "PHOTO"), ("psd", "PSD"), ("video", "VIDEO")]:
                   try:
-                      tf_res = client._xhr("GET", f"/xhr/stats?format=daily&license=all&typeFile={fp_tf}&dateStart={start_14}&dateEnd={end_m}")
+                      tf_res = client._xhr("GET", f"/xhr/stats?format=daily&license=all&typeFile={fp_tf}&dateStart={(now - timedelta(days=89)).strftime('%Y-%m-%d')}&dateEnd={end_m}")
                       tf_tot = (tf_res.get("meta") or {}).get("totals") or {}
                       tf_amt = round(float(tf_tot.get("revenue") or tf_tot.get("earnings") or 0.0), 2)
                       tf_dl = int(tf_tot.get("totalDownloads") or tf_tot.get("downloads") or 0)
@@ -7198,12 +7832,13 @@ jobs:
               all_sales.extend(report.get("adobe", {}).get("recentSales", []))
               all_sales.extend(report.get("shutterstock", {}).get("recentSales", []))
               all_sales.extend(report.get("pond5", {}).get("recentSales", []))
-              all_sales.sort(key=lambda x: str(x.get("time", "")), reverse=True)
-              report["recentSales"] = all_sales[:40]
+              all_sales.extend(report.get("freepik", {}).get("recentSales", []))
+              all_sales.sort(key=lambda x: str(x.get("time") or x.get("date") or ""), reverse=True)
+              report["recentSales"] = all_sales[:60]
 
               # 2. Build real daily graph across ALL 5 platforms (last 7-14 days)
               daily_map: Dict[str, Dict[str, float]] = defaultdict(
-                  lambda: {"adobe": 0.0, "shutterstock": 0.0, "pond5": 0.0, "freepik": 0.0, "vecteezy": 0.0}
+                  lambda: {"adobe": 0.0, "shutterstock": 0.0, "pond5": 0.0, "freepik": 0.0, "vecteezy": 0.0, "istock": 0.0}
               )
               for d_off in range(6, -1, -1):
                   d_str = (now - timedelta(days=d_off)).strftime("%Y-%m-%d")
@@ -7238,6 +7873,7 @@ jobs:
                       "pond5": round(vals["pond5"], 2),
                       "freepik": round(vals["freepik"], 2),
                       "vecteezy": round(vals["vecteezy"], 2),
+                      "istock": round(vals["istock"], 2),
                   })
               report["daily"] = daily_list
 
@@ -7311,6 +7947,12 @@ jobs:
                   "bySite": ps_by_site,
                   "items": ps_items[:60],
               }
+              print(
+                  f"[EARN-DIAG] daily={len(report.get('daily', []))} "
+                  f"sales={len(report.get('recentSales', []))} "
+                  f"payments={len(report.get('payments', []))} "
+                  f"portfolio(app={tot_app}, pen={tot_pen}, rej={tot_rej}, items={len(ps_items)})"
+              )
 
 
           def main() -> None:
@@ -7328,6 +7970,15 @@ jobs:
                   f"👋 {_greet}! | 🕒 {now.strftime('%d %b, %I:%M %p')} (ঢাকা)",
                   "",
               ]
+              _locked_sites = set()
+              try:
+                  _ds_lock = fb_get("dashboardSettings/lockedSites") or {}
+                  if isinstance(_ds_lock, dict):
+                      _locked_sites = {str(k).strip().lower() for k, v in _ds_lock.items() if v is True or str(v).lower() == "true"}
+                  if _locked_sites:
+                      print(f"[LOCKED] User-locked sites (will NOT log in): {sorted(_locked_sites)}")
+              except Exception:
+                  pass
               site_filter = os.getenv("SITE_FILTER", "all").strip().lower() or "all"
               if site_filter != "all":
                   print(f"[FILTER] Running earnings sync ONLY for: {site_filter}")
@@ -7338,7 +7989,7 @@ jobs:
 
               adobe_email = creds.get("adobe_email") or os.getenv("ADOBE_EMAIL", "")
               adobe_pass = creds.get("adobe_password") or os.getenv("ADOBE_PASSWORD", "")
-              if site_filter in ("all", "adobe") and ((adobe_email and adobe_pass) or _has_saved_session("adobe")):
+              if "adobe" not in _locked_sites and site_filter in ("all", "adobe") and ((adobe_email and adobe_pass) or _has_saved_session("adobe")):
                   try:
                       c = AdobeStockClient(
                           adobe_email,
@@ -7355,7 +8006,7 @@ jobs:
 
               ss_user = creds.get("shutterstock_user") or os.getenv("SHUTTERSTOCK_USER", "")
               ss_pass = creds.get("shutterstock_password") or os.getenv("SHUTTERSTOCK_PASSWORD", "")
-              if site_filter in ("all", "shutterstock") and ((ss_user and ss_pass) or _has_saved_session("shutterstock")):
+              if "shutterstock" not in _locked_sites and site_filter in ("all", "shutterstock") and ((ss_user and ss_pass) or _has_saved_session("shutterstock")):
                   try:
                       c = ShutterstockClient(ss_user, ss_pass)
                       if c.login():
@@ -7367,7 +8018,7 @@ jobs:
 
               p5_user = creds.get("pond5_user") or os.getenv("POND5_USER", "")
               p5_pass = creds.get("pond5_password") or os.getenv("POND5_PASSWORD", "")
-              if site_filter in ("all", "pond5") and ((p5_user and p5_pass) or _has_saved_session("pond5")):
+              if "pond5" not in _locked_sites and site_filter in ("all", "pond5") and ((p5_user and p5_pass) or _has_saved_session("pond5")):
                   try:
                       c = Pond5Client(p5_user, p5_pass)
                       if c.login():
@@ -7379,7 +8030,7 @@ jobs:
 
               fp_email = creds.get("freepik_email") or os.getenv("FREEPIK_EMAIL", "")
               fp_pass = creds.get("freepik_password") or os.getenv("FREEPIK_PASSWORD", "")
-              if site_filter in ("all", "freepik") and ((fp_email and fp_pass) or _has_saved_session("freepik")):
+              if "freepik" not in _locked_sites and site_filter in ("all", "freepik") and ((fp_email and fp_pass) or _has_saved_session("freepik")):
                   try:
                       c = FreepikClient(fp_email, fp_pass)
                       if c.login():
@@ -7391,7 +8042,7 @@ jobs:
 
               vz_email = creds.get("vecteezy_email") or os.getenv("VECTEEZY_EMAIL", "")
               vz_pass = creds.get("vecteezy_password") or os.getenv("VECTEEZY_PASSWORD", "")
-              if site_filter in ("all", "vecteezy") and ((vz_email and vz_pass) or _has_saved_session("vecteezy")):
+              if "vecteezy" not in _locked_sites and site_filter in ("all", "vecteezy") and ((vz_email and vz_pass) or _has_saved_session("vecteezy")):
                   try:
                       c = VecteezyClient(
                           vz_email,
@@ -7412,7 +8063,8 @@ jobs:
                       + report.get("shutterstock", {}).get("unpaid", 0.0)
                       + report.get("pond5", {}).get("balance", 0.0)
                       + report.get("freepik", {}).get("balance", 0.0)
-                      + report.get("vecteezy", {}).get("balance", 0.0),
+                      + report.get("vecteezy", {}).get("balance", 0.0)
+                      + report.get("istock", {}).get("balance", 0.0),
                       2,
                   )
                   build_analytics(report, now)
@@ -7464,6 +8116,8 @@ jobs:
           VECTEEZY_PASSWORD: ${{ secrets.VECTEEZY_PASSWORD }}
           VECTEEZY_GMAIL_USER: ${{ secrets.VECTEEZY_GMAIL_USER }}
           VECTEEZY_GMAIL_PASS: ${{ secrets.VECTEEZY_GMAIL_PASS }}
+          ISTOCK_EMAIL: ${{ secrets.ISTOCK_EMAIL }}
+          ISTOCK_PASSWORD: ${{ secrets.ISTOCK_PASSWORD }}
           CREDS_JSON: ${{ github.event.inputs.creds_json || toJson(github.event.client_payload.creds_json) || '' }}
         run: |
           $py = if ($env:PYTHON_EXE) { $env:PYTHON_EXE } else { "python" }
