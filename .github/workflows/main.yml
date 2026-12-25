@@ -1,5 +1,5 @@
-name: Microstock Content Studio by Meta Monjurul
-run-name: ${{ inputs.run_mode == 'vpn_test' && format('🔐 VPN test ({0})', inputs.vpn_profile) || 'Microstock Content Studio by Meta Monjurul' }} · ${{ inputs.os || 'windows-2025' }}
+name: MJ Stock Studio
+run-name: ${{ inputs.run_mode == 'vpn_test' && format('🔐 VPN test ({0})', inputs.vpn_profile) || 'MJ Stock Studio' }} · ${{ inputs.os || 'windows-2025' }}
 
 on:
   workflow_dispatch:
@@ -540,7 +540,7 @@ jobs:
         run: |
           @'
           // ============================================================================
-          //  vpn.mjs  -  OpenVPN / WireGuard tunnel helper for the Stock Content Studio automation runner
+          //  vpn.mjs  -  OpenVPN / WireGuard tunnel helper for the MJ Stock Studio automation runner
           //  v24 - profiles live in Firebase RTDB at  dashboardSettings/vpn  (per account)
           //
           //    node vpn.mjs connect     -> main automation: bring the tunnel up (or skip when disabled)
@@ -562,7 +562,7 @@ jobs:
 
           const MODE = (process.argv[2] || "connect").toLowerCase();
           const DB = (process.env.FIREBASE_DB_URL || "").replace(/\/+$/, "");
-          const ACCOUNT = process.env.ACCOUNT_LABEL || "Stock Content Studio";
+          const ACCOUNT = process.env.ACCOUNT_LABEL || "MJ Stock Studio";
 
           const PROFILE_OVERRIDE = (process.env.VPN_PROFILE || "").trim();
           const VPN_PATH = "dashboardSettings/vpn";
@@ -736,7 +736,7 @@ jobs:
             cfg = cfg.replace(/^[ \t]*(daemon|management-query-passwords|auth-retry[ \t]+interact)[ \t]*$/gmi, "");
 
             // ---- runner safety: keep the cloud DNS/metadata reachable, tunnel DNS, no prompts ----
-            const extra = ["", "# --- added by Stock Content Studio automation ---", "auth-retry none", "connect-retry 3 10", "connect-timeout 25", "resolv-retry 30", "server-poll-timeout 25", "verb 3", "mute-replay-warnings", "suppress-timestamps"];
+            const extra = ["", "# --- added by MJ Stock Studio automation ---", "auth-retry none", "connect-retry 3 10", "connect-timeout 25", "resolv-retry 30", "server-poll-timeout 25", "verb 3", "mute-replay-warnings", "suppress-timestamps"];
             if (!/^\s*explicit-exit-notify/m.test(cfg) && /^\s*proto\s+udp/mi.test(cfg)) extra.push("explicit-exit-notify 1");
             if (IS_WIN) extra.push("block-outside-dns", "route 168.63.129.16 255.255.255.255 net_gateway");    // Block DNS leak while keeping Azure metadata reachable
             if (!/^\s*dhcp-option\s+DNS/mi.test(cfg)) extra.push("dhcp-option DNS 1.1.1.1", "dhcp-option DNS 8.8.8.8");
@@ -983,7 +983,7 @@ jobs:
               log(`🛑 ${blockMsg}`);
               setEnv("VPN_ACTIVE", "0"); setOutput("vpn", "disabled");
               await report({ status: "fail", stage: "load", message: blockMsg });
-              await telegram([`🛑 <b>Stock Content Studio Blocked</b>`, "━━━━━━━━━━━━━━━━", `🧩 কারণ: <code>${esc(blockMsg)}</code>`, `🕒 ${dhakaNow()}`].join("\n"));
+              await telegram([`🛑 <b>MJ Stock Studio Blocked</b>`, "━━━━━━━━━━━━━━━━", `🧩 কারণ: <code>${esc(blockMsg)}</code>`, `🕒 ${dhakaNow()}`].join("\n"));
               process.exit(1);
             }
             const { id, profile, data } = loaded; const type = loaded.type || (profile && profile.type);
@@ -1139,7 +1139,7 @@ jobs:
         env:
           FIREBASE_DB_URL: ${{ secrets.FIREBASE_URL || 'https://stock-automation-99ed7-default-rtdb.firebaseio.com' }}
           R2_WORKER_URL: ${{ secrets.R2_WORKER_URL || 'https://stock.graphics21-bd.workers.dev' }}
-          ACCOUNT_LABEL: "Stock Content Studio"
+          ACCOUNT_LABEL: "MJ Stock Studio"
           RUN_MODE: ${{ steps.sched_gate.outputs.effective_run_mode || github.event.inputs.run_mode || 'automation' }}
           VPN_PROFILE: ${{ github.event.inputs.vpn_profile || '' }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN || secrets.TELEGRAM_BOT_TOKEN }}
@@ -2462,7 +2462,7 @@ jobs:
                   print("[RETRY-GATE] patch failed", item_id, exc)
           PY_RETRY_GATE
 
-      - name: 🚀 Run Stock Content Studio Bot
+      - name: 🚀 Run MJ Stock Studio Bot
         if: ${{ steps.sched_gate.outputs.skip != 'true' && github.event.inputs.run_mode != 'vpn_test' }}
         shell: pwsh
         env:
@@ -3677,7 +3677,7 @@ jobs:
           run_url = os.environ.get("RUN_URL") or ""
           icon = "✅" if status == "SUCCESS" else ("⚠️" if status == "CANCELLED" else "❌")
           msg = (
-              f"{icon} MJ Content Studio — Run {status}\n"
+              f"{icon} MJ Stock Studio — Run {status}\n"
               f"Mode: {mode}\n"
               f"Queue: {total} total | {submitted} done | {pending} pending | {failed} failed\n"
               f"Logs: {run_url}"
