@@ -149,7 +149,7 @@ jobs:
                   try {
                     $pickBody = @{ randomPickDate = $todayKey; randomPickTime = $targetHHMM } | ConvertTo-Json
                     Invoke-RestMethod -Uri $u -Method Patch -Body $pickBody -ContentType 'application/json' -TimeoutSec 15 | Out-Null
-                    Write-Host "[SCHEDULE-GUARD] Picked random target for $todayKey: $targetHHMM (window $startStr-$endStr)."
+                    Write-Host "[SCHEDULE-GUARD] Picked random target for ${todayKey}: $targetHHMM (window $startStr-$endStr)."
                   } catch { Write-Host "[SCHEDULE-GUARD] Could not save randomPickTime; using $targetHHMM." }
                 }
               }
